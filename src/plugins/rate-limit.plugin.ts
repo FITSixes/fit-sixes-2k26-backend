@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { Redis } from 'ioredis';
 import { RATE_LIMIT_PRESETS } from '../config/constants.js';
 import { env } from '../config/env.js';
+import { RateLimitError } from '../lib/errors.js';
 
 export async function registerRateLimitPlugin(app: FastifyInstance): Promise<void> {
   let redisClient: Redis | undefined;
@@ -39,12 +40,12 @@ export async function registerRateLimitPlugin(app: FastifyInstance): Promise<voi
       'x-ratelimit-reset': true,
       'retry-after': true,
     },
-    errorResponseBuilder: (request, context) => ({
-      error: {
-        code: 'RATE_LIMIT_EXCEEDED',
-        message: `Rate limit exceeded. Retry in ${Math.ceil(context.ttl / 1000)} seconds.`,
-        requestId: request.requestId,
-      },
-    }),
+    errorResponseBuilder: (_request, context) => {
+      const retryAfter = Math.max(1, Math.ceil(context.ttl / 1000));
+      return new RateLimitError(
+        `Rate limit exceeded. Retry in ${retryAfter} seconds.`,
+        retryAfter,
+      );
+    },
   });
 }
