@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PAGINATION_DEFAULTS, USER_ROLES } from '../../config/constants.js';
+import { divisionEnum, teamStatusEnum } from '../../db/enums.js';
 
 const booleanField = z.preprocess((value) => {
   if (typeof value === 'string') {
@@ -58,6 +59,7 @@ export const divisionRuleSchema = z
     minSquadSize: z.number().int().min(6).max(12).default(6),
     maxSquadSize: z.number().int().min(6).max(12).default(8),
     oversPerInnings: z.number().int().min(1).max(10).default(5),
+    allowWaitlist: z.boolean().optional(),
   })
   .refine((val) => val.maxSquadSize >= val.minSquadSize, {
     message: 'maxSquadSize must be greater than or equal to minSquadSize',
@@ -189,6 +191,47 @@ export const auditLogsQuerySchema = z.object({
     .default(PAGINATION_DEFAULTS.LIMIT),
 });
 
+const optionalEmptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((value) => (value === '' ? undefined : value), schema.optional());
+
+export const teamIdParamsSchema = z.object({
+  teamId: z.string().uuid(),
+});
+
+export const adminTeamsQuerySchema = z.object({
+  status: optionalEmptyToUndefined(z.enum(teamStatusEnum.enumValues)),
+  division: optionalEmptyToUndefined(z.enum(divisionEnum.enumValues)),
+  editionYear: optionalEmptyToUndefined(z.coerce.number().int().min(2018).max(2100)),
+  search: optionalEmptyToUndefined(z.string().trim().min(1).max(120)),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+  sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
+});
+
+export const reviewTeamSchema = z
+  .object({
+    decision: z.enum(['APPROVE', 'REQUEST_CHANGES', 'REJECT', 'WAITLIST']),
+    slipId: z.string().uuid().optional(),
+    notes: z.string().trim().max(2000).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      (value.decision === 'REQUEST_CHANGES' || value.decision === 'REJECT') &&
+      (!value.notes || value.notes.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['notes'],
+        message: `Reviewer notes are required when decision is ${value.decision}`,
+      });
+    }
+  });
+
 export type UpdateEventConfigBody = z.infer<typeof updateEventConfigSchema>;
 export type CreateWinnerBody = z.infer<typeof createWinnerSchema>;
 export type UpdateWinnerBody = z.infer<typeof updateWinnerSchema>;
@@ -203,3 +246,6 @@ export type CreateAnnouncementBody = z.infer<typeof createAnnouncementSchema>;
 export type UpdateAnnouncementBody = z.infer<typeof updateAnnouncementSchema>;
 export type UpdateUserRoleBody = z.infer<typeof updateUserRoleSchema>;
 export type AuditLogsQuery = z.infer<typeof auditLogsQuerySchema>;
+export type TeamIdParams = z.infer<typeof teamIdParamsSchema>;
+export type AdminTeamsQuery = z.infer<typeof adminTeamsQuerySchema>;
+export type ReviewTeamBody = z.infer<typeof reviewTeamSchema>;

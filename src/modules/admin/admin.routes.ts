@@ -11,8 +11,11 @@ import {
   deleteMediaHandler,
   deletePartnerHandler,
   deleteWinnerHandler,
+  getTeamDetailHandler,
   listAuditLogsHandler,
+  listTeamsHandler,
   presignMediaHandler,
+  reviewTeamHandler,
   updateAnnouncementHandler,
   updateEventConfigHandler,
   updateMediaHandler,
@@ -22,6 +25,7 @@ import {
   updateWinnerHandler,
 } from './admin.controller.js';
 import {
+  adminTeamsQuerySchema,
   announcementIdParamsSchema,
   auditLogsQuerySchema,
   createAnnouncementSchema,
@@ -30,7 +34,9 @@ import {
   mediaIdParamsSchema,
   partnerIdParamsSchema,
   presignMediaSchema,
+  reviewTeamSchema,
   statIdParamsSchema,
+  teamIdParamsSchema,
   updateAnnouncementSchema,
   updateEventConfigSchema,
   updateMediaSchema,
@@ -227,6 +233,42 @@ const announcementAdminRoutes: FastifyPluginAsync = async (app) => {
   );
 };
 
+const teamReviewRoutes: FastifyPluginAsync = async (app) => {
+  const typedApp = app.withTypeProvider<ZodTypeProvider>();
+  typedApp.addHook('onRequest', authorize('REVIEWER', 'ADMIN'));
+
+  typedApp.get(
+    '/teams',
+    {
+      schema: {
+        querystring: adminTeamsQuerySchema,
+      },
+    },
+    listTeamsHandler,
+  );
+
+  typedApp.get(
+    '/teams/:teamId',
+    {
+      schema: {
+        params: teamIdParamsSchema,
+      },
+    },
+    getTeamDetailHandler,
+  );
+
+  typedApp.post(
+    '/teams/:teamId/review',
+    {
+      schema: {
+        params: teamIdParamsSchema,
+        body: reviewTeamSchema,
+      },
+    },
+    reviewTeamHandler,
+  );
+};
+
 export const adminRoutes: FastifyPluginAsync = async (app) => {
   // Enforce required authentication and Cache-Control: no-store across all /api/v1/admin/* endpoints.
   // Registering auth/RBAC on onRequest ensures 401/403 precede schema preValidation.
@@ -240,4 +282,5 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
 
   await app.register(adminOnlyRoutes);
   await app.register(announcementAdminRoutes);
+  await app.register(teamReviewRoutes);
 };

@@ -1,12 +1,33 @@
-import { sql } from 'drizzle-orm';
+import argon2 from 'argon2';
+import { eq, sql } from 'drizzle-orm';
+import { ARGON2_OPTIONS } from '../../config/constants.js';
+import { env } from '../../config/env.js';
 import { db } from '../index.js';
 import {
   announcements,
   mediaAssets,
   partners,
+  paymentSlips,
+  players,
   siteStats,
+  teams,
+  users,
   winners,
 } from '../schema/index.js';
+
+const DEV_REVIEWER_EMAIL = 'reviewer@fitsixes.lk';
+const DEV_CAPTAIN_EMAIL = 'captain@fitsixes.lk';
+const DEV_APPROVED_TEAM_ID = '11111111-1111-4111-8111-111111111001';
+const DEV_DRAFT_TEAM_ID = '11111111-1111-4111-8111-111111111002';
+const DEV_PAYMENT_SLIP_ID = '33333333-3333-4333-8333-333333333001';
+const DEV_PLAYER_IDS = [
+  '22222222-2222-4222-8222-222222222001',
+  '22222222-2222-4222-8222-222222222002',
+  '22222222-2222-4222-8222-222222222003',
+  '22222222-2222-4222-8222-222222222004',
+  '22222222-2222-4222-8222-222222222005',
+  '22222222-2222-4222-8222-222222222006',
+] as const;
 
 export async function seedDevData(adminUserId: string): Promise<void> {
   const [winnerCount] = await db
@@ -242,4 +263,206 @@ export async function seedDevData(adminUserId: string): Promise<void> {
     ]);
     console.log('[seed:dev] Seeded sample announcement');
   }
+
+  const devPassword = env.ADMIN_SEED_PASSWORD ?? 'ChangeMe123!@#';
+  const passwordHash = await argon2.hash(devPassword, {
+    type: argon2.argon2id,
+    ...ARGON2_OPTIONS,
+  });
+  const now = new Date();
+
+  await db
+    .insert(users)
+    .values([
+      {
+        email: DEV_REVIEWER_EMAIL,
+        passwordHash,
+        fullName: 'FIT Sixes Reviewer',
+        phone: '+94770000001',
+        organizationType: 'INTERNAL',
+        organizationName: "IT Faculty Students' Union, University of Moratuwa",
+        role: 'REVIEWER',
+        emailVerifiedAt: now,
+        isActive: true,
+      },
+      {
+        email: DEV_CAPTAIN_EMAIL,
+        passwordHash,
+        fullName: 'Kamal Perera',
+        phone: '+94771234567',
+        organizationType: 'INDUSTRY',
+        organizationName: 'Acme Tech Lanka',
+        role: 'CAPTAIN',
+        emailVerifiedAt: now,
+        isActive: true,
+      },
+    ])
+    .onConflictDoNothing();
+
+  const [reviewer] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(sql`lower(${users.email})`, DEV_REVIEWER_EMAIL))
+    .limit(1);
+
+  const [captain] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(sql`lower(${users.email})`, DEV_CAPTAIN_EMAIL))
+    .limit(1);
+
+  if (!reviewer || !captain) {
+    throw new Error('[seed:dev] Failed to resolve seeded reviewer or captain user');
+  }
+
+  await db
+    .insert(teams)
+    .values([
+      {
+        id: DEV_APPROVED_TEAM_ID,
+        editionYear: 2026,
+        registrationCode: 'FS26-MI-001',
+        captainUserId: captain.id,
+        division: 'MENS_INDUSTRY',
+        teamName: 'Acme Strikers',
+        organizationName: 'Acme Tech Lanka',
+        captainName: 'Kamal Perera',
+        captainEmail: DEV_CAPTAIN_EMAIL,
+        captainPhone: '+94771234567',
+        viceCaptainPhone: '+94777654321',
+        status: 'APPROVED',
+        feeAmountLkr: 25000,
+        reviewNotes: 'Payment slip verified by committee.',
+        reviewedBy: reviewer.id,
+        reviewedAt: now,
+        submittedAt: now,
+      },
+      {
+        id: DEV_DRAFT_TEAM_ID,
+        editionYear: 2026,
+        registrationCode: null,
+        captainUserId: captain.id,
+        division: 'MENS_UNIVERSITY',
+        teamName: 'UoM IT Mavericks',
+        organizationName: 'University of Moratuwa',
+        captainName: 'Kamal Perera',
+        captainEmail: DEV_CAPTAIN_EMAIL,
+        captainPhone: '+94771234567',
+        viceCaptainPhone: null,
+        status: 'DRAFT',
+        feeAmountLkr: 10000,
+      },
+    ])
+    .onConflictDoNothing();
+
+  const [approvedTeam] = await db
+    .select({ id: teams.id })
+    .from(teams)
+    .where(eq(teams.id, DEV_APPROVED_TEAM_ID))
+    .limit(1);
+
+  if (approvedTeam) {
+    await db
+      .insert(players)
+      .values([
+        {
+          id: DEV_PLAYER_IDS[0],
+          teamId: approvedTeam.id,
+          fullName: 'Kamal Perera',
+          role: 'ALL_ROUNDER',
+          isCaptain: true,
+          isSubstitute: false,
+          identifierType: 'NIC',
+          identifierNumber: '199812345678',
+          jerseyNumber: 7,
+          tshirtSize: 'L',
+        },
+        {
+          id: DEV_PLAYER_IDS[1],
+          teamId: approvedTeam.id,
+          fullName: 'Nimal Silva',
+          role: 'BATTER',
+          isCaptain: false,
+          isSubstitute: false,
+          identifierType: 'NIC',
+          identifierNumber: '199923456789',
+          jerseyNumber: 10,
+          tshirtSize: 'M',
+        },
+        {
+          id: DEV_PLAYER_IDS[2],
+          teamId: approvedTeam.id,
+          fullName: 'Kasun Fernando',
+          role: 'BOWLER',
+          isCaptain: false,
+          isSubstitute: false,
+          identifierType: 'NIC',
+          identifierNumber: '199734567890',
+          jerseyNumber: 18,
+          tshirtSize: 'L',
+        },
+        {
+          id: DEV_PLAYER_IDS[3],
+          teamId: approvedTeam.id,
+          fullName: 'Ruwan Jayawardena',
+          role: 'WICKET_KEEPER',
+          isCaptain: false,
+          isSubstitute: false,
+          identifierType: 'NIC',
+          identifierNumber: '200045678901',
+          jerseyNumber: 1,
+          tshirtSize: 'M',
+        },
+        {
+          id: DEV_PLAYER_IDS[4],
+          teamId: approvedTeam.id,
+          fullName: 'Dilshan Bandara',
+          role: 'BATTER',
+          isCaptain: false,
+          isSubstitute: false,
+          identifierType: 'COMPANY_ID',
+          identifierNumber: 'ACME-EMP-105',
+          jerseyNumber: 23,
+          tshirtSize: 'XL',
+        },
+        {
+          id: DEV_PLAYER_IDS[5],
+          teamId: approvedTeam.id,
+          fullName: 'Tharindu Mendis',
+          role: 'BOWLER',
+          isCaptain: false,
+          isSubstitute: false,
+          identifierType: 'COMPANY_ID',
+          identifierNumber: 'ACME-EMP-106',
+          jerseyNumber: 99,
+          tshirtSize: 'S',
+        },
+      ])
+      .onConflictDoNothing();
+
+    await db
+      .insert(paymentSlips)
+      .values([
+        {
+          id: DEV_PAYMENT_SLIP_ID,
+          teamId: approvedTeam.id,
+          uploadedBy: captain.id,
+          fileKey: `slips/2026/${approvedTeam.id}/${DEV_PAYMENT_SLIP_ID}.jpg`,
+          fileMimeType: 'image/jpeg',
+          fileSizeBytes: 245760,
+          bankName: 'Commercial Bank',
+          paymentMethod: 'BANK_TRANSFER',
+          referenceNumber: 'COMB-2026-0001',
+          paidAmountLkr: 25000,
+          paidAt: now,
+          status: 'VERIFIED',
+          reviewerNotes: 'Verified against bank statement.',
+          reviewedBy: reviewer.id,
+          reviewedAt: now,
+        },
+      ])
+      .onConflictDoNothing();
+  }
+
+  console.log('[seed:dev] Ensured sample reviewer, captain, teams, players, and payment slip');
 }
