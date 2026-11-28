@@ -1,0 +1,1415 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import sharp from 'sharp';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  auditLogs,
+  eventConfigs,
+  paymentSlips,
+  players,
+  teams,
+  users,
+  type AuditLog,
+  type DivisionsConfig,
+  type EventConfig,
+  type PaymentSlip,
+  type Player,
+  type Team,
+  type User,
+} from '../../src/db/schema/index.js';
+import type * as storageServiceModule from '../../src/services/storage.service.js';
+import { createBearerAuthHeader } from '../helpers/auth.js';
+
+interface TeamsStore {
+  users: User[];
+  eventConfigs: EventConfig[];
+  teams: Team[];
+  players: Player[];
+  paymentSlips: PaymentSlip[];
+  auditLogs: AuditLog[];
+}
+
+const SNAKE_TO_CAMEL: Record<string, string> = {
+  id: 'id',
+  email: 'email',
+  password_hash: 'passwordHash',
+  full_name: 'fullName',
+  phone: 'phone',
+  organization_type: 'organizationType',
+  organization_name: 'organizationName',
+  role: 'role',
+  email_verified_at: 'emailVerifiedAt',
+  is_active: 'isActive',
+  last_login_at: 'lastLoginAt',
+  created_at: 'createdAt',
+  updated_at: 'updatedAt',
+  edition_year: 'editionYear',
+  event_name: 'eventName',
+  event_start_at: 'eventStartAt',
+  timezone: 'timezone',
+  hero_badge_text: 'heroBadgeText',
+  is_preview_mode: 'isPreviewMode',
+  preview_notice_text: 'previewNoticeText',
+  registration_open_at: 'registrationOpenAt',
+  registration_close_at: 'registrationCloseAt',
+  squad_lock_at: 'squadLockAt',
+  partner_section_label: 'partnerSectionLabel',
+  partner_display_year: 'partnerDisplayYear',
+  venue_name: 'venueName',
+  venue_map_url: 'venueMapUrl',
+  contact_email: 'contactEmail',
+  contact_phone: 'contactPhone',
+  divisions_config: 'divisionsConfig',
+  how_to_register_md: 'howToRegisterMd',
+  updated_by: 'updatedBy',
+  registration_code: 'registrationCode',
+  captain_user_id: 'captainUserId',
+  division: 'division',
+  team_name: 'teamName',
+  captain_name: 'captainName',
+  captain_email: 'captainEmail',
+  captain_phone: 'captainPhone',
+  vice_captain_phone: 'viceCaptainPhone',
+  status: 'status',
+  fee_amount_lkr: 'feeAmountLkr',
+  review_notes: 'reviewNotes',
+  reviewed_by: 'reviewedBy',
+  reviewed_at: 'reviewedAt',
+  submitted_at: 'submittedAt',
+  team_id: 'teamId',
+  is_captain: 'isCaptain',
+  is_substitute: 'isSubstitute',
+  identifier_type: 'identifierType',
+  identifier_number: 'identifierNumber',
+  jersey_number: 'jerseyNumber',
+  tshirt_size: 'tshirtSize',
+  uploaded_by: 'uploadedBy',
+  file_key: 'fileKey',
+  file_mime_type: 'fileMimeType',
+  file_size_bytes: 'fileSizeBytes',
+  bank_name: 'bankName',
+  payment_method: 'paymentMethod',
+  reference_number: 'referenceNumber',
+  paid_amount_lkr: 'paidAmountLkr',
+  paid_at: 'paidAt',
+  reviewer_notes: 'reviewerNotes',
+  actor_user_id: 'actorUserId',
+  action: 'action',
+  entity_type: 'entityType',
+  entity_id: 'entityId',
+  before_state: 'beforeState',
+  after_state: 'afterState',
+  ip_address: 'ipAddress',
+};
+
+const dialect = new PgDialect();
+
+function stripOuterParens(expr: string): string {
+  let trimmed = expr.trim();
+  while (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    let depth = 0;
+    let wrapsWhole = true;
+    for (let i = 0; i < trimmed.length; i++) {
+      if (trimmed[i] === '(') depth++;
+      else if (trimmed[i] === ')') depth--;
+      if (depth === 0 && i < trimmed.length - 1) {
+        wrapsWhole = false;
+        break;
+      }
+    }
+    if (!wrapsWhole) break;
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function splitTopLevelAnd(sqlText: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  const lower = sqlText.toLowerCase();
+
+  for (let i = 0; i < sqlText.length; i++) {
+    const ch = sqlText[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (depth === 0 && lower.startsWith(' and ', i)) {
+      parts.push(sqlText.slice(start, i));
+      i += 4;
+      start = i + 1;
+    }
+  }
+  parts.push(sqlText.slice(start));
+  return parts.map(stripOuterParens).filter(Boolean);
+}
+
+function resolveColRef(lhs: string): { table?: string; key: string; isLower: boolean } {
+  const clean = lhs.trim();
+  const lowerMatch = clean.match(/^lower\((.+)\)$/i);
+  const inner = (lowerMatch?.[1] ?? clean).trim();
+  const parts = inner.split('.').map((p) => p.replace(/"/g, '').trim());
+  if (parts.length >= 2) {
+    const rawCol = parts[parts.length - 1] ?? inner;
+    return {
+      table: parts[parts.length - 2],
+      key: SNAKE_TO_CAMEL[rawCol] ?? rawCol,
+      isLower: Boolean(lowerMatch),
+    };
+  }
+  const rawCol = parts[0] ?? inner;
+  return {
+    key: SNAKE_TO_CAMEL[rawCol] ?? rawCol,
+    isLower: Boolean(lowerMatch),
+  };
+}
+
+function readColumnValue(
+  rowOrJoined: Record<string, unknown>,
+  ref: { table?: string; key: string; isLower: boolean },
+  isJoined: boolean,
+): unknown {
+  let raw: unknown;
+  if (isJoined && ref.table && ref.table in rowOrJoined) {
+    const sub = rowOrJoined[ref.table] as Record<string, unknown> | undefined;
+    raw = sub?.[ref.key];
+  } else {
+    raw = rowOrJoined[ref.key];
+  }
+  return ref.isLower && typeof raw === 'string' ? raw.toLowerCase() : raw;
+}
+
+function matchesWhere(
+  row: Record<string, unknown>,
+  whereSql?: SQL,
+  isJoined = false,
+): boolean {
+  if (!whereSql) return true;
+  const { sql: querySql, params } = dialect.sqlToQuery(whereSql);
+  const clauses = splitTopLevelAnd(stripOuterParens(querySql));
+
+  for (const clause of clauses) {
+    const isNullMatch = clause.match(/^(.+?)\s+is\s+null$/i);
+    if (isNullMatch?.[1]) {
+      const ref = resolveColRef(isNullMatch[1]);
+      const val = readColumnValue(row, ref, isJoined);
+      if (val !== null && val !== undefined) return false;
+      continue;
+    }
+
+    const inMatch = clause.match(/^(.+?)\s+in\s*\((.+)\)$/i);
+    if (inMatch?.[1] && inMatch[2]) {
+      const ref = resolveColRef(inMatch[1]);
+      const val = readColumnValue(row, ref, isJoined);
+      const placeholders = [...inMatch[2].matchAll(/\$(\d+)/g)].map(
+        (m) => params[Number(m[1]) - 1],
+      );
+      if (!placeholders.includes(val)) return false;
+      continue;
+    }
+
+    const neMatch = clause.match(/^(.+?)\s*(?:<>|!=)\s*\$(\d+)$/);
+    if (neMatch?.[1] && neMatch[2]) {
+      const ref = resolveColRef(neMatch[1]);
+      const expected = params[Number(neMatch[2]) - 1];
+      const val = readColumnValue(row, ref, isJoined);
+      if (val === expected) return false;
+      continue;
+    }
+
+    const eqMatch = clause.match(/^(.+?)\s*=\s*\$(\d+)$/);
+    if (eqMatch?.[1] && eqMatch[2]) {
+      const ref = resolveColRef(eqMatch[1]);
+      const expected = params[Number(eqMatch[2]) - 1];
+      const val = readColumnValue(row, ref, isJoined);
+      if (val !== expected) return false;
+      continue;
+    }
+  }
+
+  return true;
+}
+
+function pickFields(
+  rowOrJoined: Record<string, unknown>,
+  selection?: Record<string, unknown>,
+  isJoined = false,
+): Record<string, unknown> {
+  if (!selection) {
+    return { ...rowOrJoined };
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [alias, selVal] of Object.entries(selection)) {
+    if (alias === 'count') {
+      continue;
+    }
+    if (isJoined && selVal && typeof selVal === 'object' && 'table' in selVal && 'name' in selVal) {
+      const colObj = selVal as { name: string; table?: { [key: symbol]: string } };
+      const tableName =
+        (colObj.table as Record<symbol, string> | undefined)?.[Symbol.for('drizzle:Name')] ??
+        undefined;
+      const key = SNAKE_TO_CAMEL[colObj.name] ?? colObj.name;
+      if (tableName && tableName in rowOrJoined) {
+        out[alias] = (rowOrJoined[tableName] as Record<string, unknown>)[key];
+        continue;
+      }
+    }
+    out[alias] = rowOrJoined[alias];
+  }
+  return out;
+}
+
+const ADMIN_ID = '11111111-1111-4111-8111-111111111111';
+const REVIEWER_ID = '22222222-2222-4222-8222-222222222222';
+const CAPTAIN_1_ID = '33333333-3333-4333-8333-333333333333';
+const CAPTAIN_2_ID = '44444444-4444-4444-8444-444444444444';
+const UNVERIFIED_CAPTAIN_ID = '55555555-5555-4555-8555-555555555555';
+const SCORER_ID = '66666666-6666-4666-8666-666666666666';
+
+function createDefaultDivisionsConfig(): DivisionsConfig {
+  return {
+    MENS_INDUSTRY: {
+      enabled: true,
+      label: "Men's Industry",
+      feeAmountLkr: 25000,
+      maxTeams: 32,
+      minSquadSize: 6,
+      maxSquadSize: 8,
+      oversPerInnings: 5,
+    },
+    WOMENS_INDUSTRY: {
+      enabled: true,
+      label: "Women's Industry",
+      feeAmountLkr: 20000,
+      maxTeams: 16,
+      minSquadSize: 6,
+      maxSquadSize: 8,
+      oversPerInnings: 5,
+    },
+    MENS_UNIVERSITY: {
+      enabled: true,
+      label: "Men's University",
+      feeAmountLkr: 10000,
+      maxTeams: 32,
+      minSquadSize: 6,
+      maxSquadSize: 8,
+      oversPerInnings: 5,
+    },
+    WOMENS_UNIVERSITY: {
+      enabled: false,
+      label: "Women's University",
+      feeAmountLkr: 8000,
+      maxTeams: 16,
+      minSquadSize: 6,
+      maxSquadSize: 8,
+      oversPerInnings: 5,
+    },
+  };
+}
+
+function createInitialStore(): TeamsStore {
+  const now = new Date();
+  return {
+    users: [
+      {
+        id: ADMIN_ID,
+        email: 'admin@fitsixes.lk',
+        passwordHash: 'hash',
+        fullName: 'Tournament Admin',
+        phone: '+94770000001',
+        organizationType: 'INTERNAL',
+        organizationName: 'FIT Committee',
+        role: 'ADMIN',
+        emailVerifiedAt: now,
+        isActive: true,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: REVIEWER_ID,
+        email: 'reviewer@fitsixes.lk',
+        passwordHash: 'hash',
+        fullName: 'Committee Reviewer',
+        phone: '+94770000002',
+        organizationType: 'INTERNAL',
+        organizationName: 'FIT Committee',
+        role: 'REVIEWER',
+        emailVerifiedAt: now,
+        isActive: true,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: CAPTAIN_1_ID,
+        email: 'captain1@acme.lk',
+        passwordHash: 'hash',
+        fullName: 'Captain One',
+        phone: '+94771111111',
+        organizationType: 'INDUSTRY',
+        organizationName: 'Acme Tech',
+        role: 'CAPTAIN',
+        emailVerifiedAt: now,
+        isActive: true,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: CAPTAIN_2_ID,
+        email: 'captain2@beta.lk',
+        passwordHash: 'hash',
+        fullName: 'Captain Two',
+        phone: '+94772222222',
+        organizationType: 'INDUSTRY',
+        organizationName: 'Beta Corp',
+        role: 'CAPTAIN',
+        emailVerifiedAt: now,
+        isActive: true,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: UNVERIFIED_CAPTAIN_ID,
+        email: 'unverified@gamma.lk',
+        passwordHash: 'hash',
+        fullName: 'Unverified Captain',
+        phone: '+94773333333',
+        organizationType: 'INDUSTRY',
+        organizationName: 'Gamma Ltd',
+        role: 'CAPTAIN',
+        emailVerifiedAt: null,
+        isActive: true,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: SCORER_ID,
+        email: 'scorer@fitsixes.lk',
+        passwordHash: 'hash',
+        fullName: 'Match Scorer',
+        phone: '+94774444444',
+        organizationType: 'INTERNAL',
+        organizationName: 'FIT Committee',
+        role: 'SCORER',
+        emailVerifiedAt: now,
+        isActive: true,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    eventConfigs: [
+      {
+        id: '99999999-9999-4999-8999-999999999991',
+        editionYear: 2026,
+        eventName: 'FIT Sixes 2K26',
+        eventStartAt: null,
+        timezone: 'Asia/Colombo',
+        heroBadgeText: 'Registration Open',
+        isPreviewMode: false,
+        previewNoticeText: '',
+        registrationOpenAt: new Date(now.getTime() - 24 * 60 * 60 * 1000),
+        registrationCloseAt: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+        squadLockAt: null,
+        partnerSectionLabel: 'Our 2026 partners',
+        partnerDisplayYear: 2026,
+        venueName: 'University of Moratuwa Grounds',
+        venueMapUrl: null,
+        contactEmail: 'info@fitsixes.lk',
+        contactPhone: '+94770000000',
+        divisionsConfig: createDefaultDivisionsConfig(),
+        howToRegisterMd: '## Register',
+        isActive: true,
+        updatedBy: ADMIN_ID,
+        updatedAt: now,
+      },
+    ],
+    teams: [],
+    players: [],
+    paymentSlips: [],
+    auditLogs: [],
+  };
+}
+
+const mockStore: TeamsStore = createInitialStore();
+const mockStagingBlobs = new Map<string, Buffer>();
+const mockUploadedSlips = new Map<string, { body: Buffer; contentType: string }>();
+
+const mockSendTeamSubmittedEmail = vi.fn(async () => ({
+  delivered: true,
+  provider: 'console' as const,
+}));
+
+function getTableRows(table: unknown): Record<string, unknown>[] {
+  if (table === users) return mockStore.users as unknown as Record<string, unknown>[];
+  if (table === eventConfigs) return mockStore.eventConfigs as unknown as Record<string, unknown>[];
+  if (table === teams) return mockStore.teams as unknown as Record<string, unknown>[];
+  if (table === players) return mockStore.players as unknown as Record<string, unknown>[];
+  if (table === paymentSlips) return mockStore.paymentSlips as unknown as Record<string, unknown>[];
+  if (table === auditLogs) return mockStore.auditLogs as unknown as Record<string, unknown>[];
+  throw new Error('Unsupported table in in-memory teams DB mock');
+}
+
+function getTableName(table: unknown): string {
+  if (table === teams) return 'teams';
+  if (table === players) return 'players';
+  if (table === paymentSlips) return 'payment_slips';
+  if (table === eventConfigs) return 'event_configs';
+  if (table === users) return 'users';
+  if (table === auditLogs) return 'audit_logs';
+  return 'unknown';
+}
+
+function createDbExecutor() {
+  return {
+    execute: async () => [{ '?column?': 1 }],
+    select: (selection?: Record<string, unknown>) => ({
+      from: (table: unknown) => {
+        let whereClause: SQL | undefined;
+        let maxRows: number | undefined;
+        let joinedTable: unknown | undefined;
+
+        const run = () => {
+          const isCountQuery = Boolean(selection && 'count' in selection);
+          if (joinedTable === teams && table === players) {
+            const joinedRows = mockStore.players
+              .map((p) => {
+                const t = mockStore.teams.find((teamRow) => teamRow.id === p.teamId);
+                return t ? { players: p, teams: t } : null;
+              })
+              .filter((r): r is { players: Player; teams: Team } => r !== null)
+              .filter((r) => matchesWhere(r as unknown as Record<string, unknown>, whereClause, true));
+
+            if (isCountQuery) {
+              return [{ count: joinedRows.length }];
+            }
+            const sliced = maxRows !== undefined ? joinedRows.slice(0, maxRows) : joinedRows;
+            return sliced.map((r) =>
+              pickFields(r as unknown as Record<string, unknown>, selection, true),
+            );
+          }
+
+          const rows = getTableRows(table).filter((r) => matchesWhere(r, whereClause));
+          if (isCountQuery) {
+            return [{ count: rows.length }];
+          }
+          const sliced = maxRows !== undefined ? rows.slice(0, maxRows) : rows;
+          return sliced.map((r) => pickFields(r, selection));
+        };
+
+        const chain = {
+          innerJoin: (targetTable: unknown, _on: SQL) => {
+            joinedTable = targetTable;
+            return chain;
+          },
+          where: (cond: SQL) => {
+            whereClause = cond;
+            return chain;
+          },
+          orderBy: () => chain,
+          limit: (n: number) => {
+            maxRows = n;
+            return Promise.resolve(run());
+          },
+          then: <TResult1 = Record<string, unknown>[], TResult2 = never>(
+            onfulfilled?:
+              | ((value: Record<string, unknown>[]) => TResult1 | PromiseLike<TResult1>)
+              | null,
+            onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+          ) => Promise.resolve(run()).then(onfulfilled, onrejected),
+        };
+
+        return chain;
+      },
+    }),
+    insert: (table: unknown) => ({
+      values: (values: Record<string, unknown> | Record<string, unknown>[]) => {
+        const items = Array.isArray(values) ? values : [values];
+        const now = new Date();
+        const rows = getTableRows(table);
+        const inserted: Record<string, unknown>[] = [];
+
+        for (const item of items) {
+          if (table === teams) {
+            const editionYear = Number(item.editionYear ?? 2026);
+            const division = String(item.division);
+            const teamName = String(item.teamName);
+            const duplicate = mockStore.teams.some(
+              (t) =>
+                t.editionYear === editionYear &&
+                t.division === division &&
+                t.status !== 'WITHDRAWN' &&
+                t.teamName.toLowerCase() === teamName.toLowerCase(),
+            );
+            if (duplicate) {
+              const err = new Error('duplicate key value violates unique constraint') as Error & {
+                code: string;
+              };
+              err.code = '23505';
+              throw err;
+            }
+          }
+
+          const row: Record<string, unknown> = {
+            id: randomUUID(),
+            createdAt: now,
+            ...(getTableName(table) === 'teams'
+              ? {
+                  editionYear: 2026,
+                  registrationCode: null,
+                  viceCaptainPhone: null,
+                  status: 'DRAFT',
+                  reviewNotes: null,
+                  reviewedBy: null,
+                  reviewedAt: null,
+                  submittedAt: null,
+                  updatedAt: now,
+                }
+              : {}),
+            ...(getTableName(table) === 'players'
+              ? {
+                  isCaptain: false,
+                  isSubstitute: false,
+                  jerseyNumber: null,
+                  tshirtSize: null,
+                  updatedAt: now,
+                }
+              : {}),
+            ...(getTableName(table) === 'payment_slips'
+              ? {
+                  status: 'PENDING',
+                  reviewerNotes: null,
+                  reviewedBy: null,
+                  reviewedAt: null,
+                }
+              : {}),
+            ...item,
+          };
+          rows.push(row);
+          inserted.push(row);
+        }
+
+        return {
+          returning: (selection?: Record<string, unknown>) =>
+            Promise.resolve(inserted.map((r) => pickFields(r, selection))),
+          then: <TResult1 = void, TResult2 = never>(
+            onfulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+            onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+          ) => Promise.resolve().then(onfulfilled, onrejected),
+        };
+      },
+    }),
+    update: (table: unknown) => ({
+      set: (updates: Record<string, unknown>) => ({
+        where: (cond: SQL) => {
+          const rows = getTableRows(table);
+          const updated: Record<string, unknown>[] = [];
+
+          for (const row of rows) {
+            if (matchesWhere(row, cond)) {
+              Object.assign(row, updates);
+              updated.push(row);
+            }
+          }
+
+          return {
+            returning: (selection?: Record<string, unknown>) =>
+              Promise.resolve(updated.map((r) => pickFields(r, selection))),
+            then: <TResult1 = void, TResult2 = never>(
+              onfulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+              onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+            ) => Promise.resolve().then(onfulfilled, onrejected),
+          };
+        },
+      }),
+    }),
+    delete: (table: unknown) => ({
+      where: (cond: SQL) => {
+        const rows = getTableRows(table);
+        const kept: Record<string, unknown>[] = [];
+        const deleted: Record<string, unknown>[] = [];
+
+        for (const row of rows) {
+          if (matchesWhere(row, cond)) {
+            deleted.push(row);
+          } else {
+            kept.push(row);
+          }
+        }
+
+        rows.splice(0, rows.length, ...kept);
+
+        return {
+          returning: (selection?: Record<string, unknown>) =>
+            Promise.resolve(deleted.map((r) => pickFields(r, selection))),
+          then: <TResult1 = void, TResult2 = never>(
+            onfulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+            onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+          ) => Promise.resolve().then(onfulfilled, onrejected),
+        };
+      },
+    }),
+  };
+}
+
+vi.mock('../../src/db/index.js', () => {
+  const db = createDbExecutor();
+
+  async function withTransaction<T>(fn: (tx: ReturnType<typeof createDbExecutor>) => Promise<T>): Promise<T> {
+    const snapshot: TeamsStore = {
+      users: mockStore.users.map((r) => ({ ...r })),
+      eventConfigs: mockStore.eventConfigs.map((r) => ({ ...r })),
+      teams: mockStore.teams.map((r) => ({ ...r })),
+      players: mockStore.players.map((r) => ({ ...r })),
+      paymentSlips: mockStore.paymentSlips.map((r) => ({ ...r })),
+      auditLogs: mockStore.auditLogs.map((r) => ({ ...r })),
+    };
+
+    try {
+      return await fn(createDbExecutor());
+    } catch (error) {
+      mockStore.users = snapshot.users;
+      mockStore.eventConfigs = snapshot.eventConfigs;
+      mockStore.teams = snapshot.teams;
+      mockStore.players = snapshot.players;
+      mockStore.paymentSlips = snapshot.paymentSlips;
+      mockStore.auditLogs = snapshot.auditLogs;
+      throw error;
+    }
+  }
+
+  return {
+    db,
+    withTransaction,
+    pingDatabase: vi.fn(async () => undefined),
+  };
+});
+
+vi.mock('@aws-sdk/s3-request-presigner', () => ({
+  getSignedUrl: vi.fn(async (_client: unknown, command: { input?: { Key?: string } }) => {
+    const key = command?.input?.Key ?? 'unknown';
+    return `https://r2.example.com/signed/${key}?X-Amz-Expires=300`;
+  }),
+}));
+
+vi.mock('../../src/services/storage.service.js', async () => {
+  const actual = await vi.importActual<typeof storageServiceModule>(
+    '../../src/services/storage.service.js',
+  );
+
+  return {
+    ...actual,
+    getR2Client: vi.fn(() => ({
+      send: vi.fn(async (command: { input?: { Key?: string; Body?: Buffer; ContentType?: string } }) => {
+        if (command?.input?.Key && command.input.Body) {
+          mockUploadedSlips.set(command.input.Key, {
+            body: command.input.Body,
+            contentType: command.input.ContentType ?? 'application/octet-stream',
+          });
+        }
+        return {};
+      }),
+    })),
+    createStagingUploadUrl: vi.fn(async (input) => {
+      return actual.createStagingUploadUrl({
+        ...input,
+        // Use actual validation logic; getR2Client inside actual is not our mocked export because
+        // ESM module self-calls don't go through export bindings, so handle presign cleanly:
+      }).catch(async (err) => {
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'STORAGE_NOT_CONFIGURED') {
+          return {
+            uploadUrl: `https://r2.example.com/presigned/${input.keyPrefix ?? 'staging'}/mock-key`,
+            key: `${input.keyPrefix ?? 'staging'}/mock-staging-key.jpg`,
+            bucket: input.bucket ?? 'fit-sixes-private',
+            expiresIn: input.expiresIn ?? 300,
+            contentType: input.contentType,
+            maxBytes: input.maxBytes ?? 5 * 1024 * 1024,
+          };
+        }
+        throw err;
+      });
+    }),
+    getObjectBuffer: vi.fn(async (_bucket: string, key: string) => {
+      const buf = mockStagingBlobs.get(key);
+      if (!buf) {
+        throw new Error(`Missing mock staging blob for key: ${key}`);
+      }
+      return buf;
+    }),
+    deleteObject: vi.fn(async (_bucket: string, key: string) => {
+      mockStagingBlobs.delete(key);
+    }),
+    generatePrivateDownloadUrl: vi.fn(async (fileKey: string, expiresIn = 60) => {
+      return `https://r2.example.com/private/${fileKey}?expiresIn=${expiresIn}`;
+    }),
+  };
+});
+
+vi.mock('../../src/services/email.service.js', () => ({
+  sendTeamSubmittedEmail: mockSendTeamSubmittedEmail,
+  sendVerificationEmail: vi.fn(async () => ({ delivered: true, provider: 'console' })),
+  sendPasswordResetEmail: vi.fn(async () => ({ delivered: true, provider: 'console' })),
+  sendTeamApprovedEmail: vi.fn(async () => ({ delivered: true, provider: 'console' })),
+  sendTeamChangesRequestedEmail: vi.fn(async () => ({ delivered: true, provider: 'console' })),
+  sendTeamRejectedEmail: vi.fn(async () => ({ delivered: true, provider: 'console' })),
+}));
+
+function buildValidPlayers(idPrefix = '19990000000') {
+  return Array.from({ length: 6 }, (_, i) => ({
+    fullName: `Player ${i + 1}`,
+    role: 'BATTER' as const,
+    isCaptain: i === 0,
+    isSubstitute: false,
+    identifierType: 'NIC' as const,
+    identifierNumber: `${idPrefix}${i + 1}`,
+    jerseyNumber: i + 1,
+    tshirtSize: 'M' as const,
+  }));
+}
+
+async function createSampleJpegBuffer(): Promise<Buffer> {
+  return sharp({
+    create: {
+      width: 60,
+      height: 40,
+      channels: 3,
+      background: { r: 20, g: 100, b: 200 },
+    },
+  })
+    .jpeg({ quality: 90 })
+    .withMetadata({
+      exif: {
+        IFD0: {
+          Make: 'TestPhone',
+        },
+      },
+    })
+    .toBuffer();
+}
+
+describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-slips/*)', () => {
+  let app: FastifyInstance;
+
+  beforeAll(async () => {
+    const { buildApp } = await import('../../src/app.js');
+    app = await buildApp();
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  beforeEach(() => {
+    const fresh = createInitialStore();
+    mockStore.users = fresh.users;
+    mockStore.eventConfigs = fresh.eventConfigs;
+    mockStore.teams = fresh.teams;
+    mockStore.players = fresh.players;
+    mockStore.paymentSlips = fresh.paymentSlips;
+    mockStore.auditLogs = fresh.auditLogs;
+    mockStagingBlobs.clear();
+    mockUploadedSlips.clear();
+    mockSendTeamSubmittedEmail.mockClear();
+  });
+
+  it('enforces authentication, Cache-Control: no-store, registration window, division enabled, draft cap, and duplicate team name 409', async () => {
+    const cap1Auth = await createBearerAuthHeader({ userId: CAPTAIN_1_ID, role: 'CAPTAIN' });
+    const cap2Auth = await createBearerAuthHeader({ userId: CAPTAIN_2_ID, role: 'CAPTAIN' });
+    const scorerAuth = await createBearerAuthHeader({ userId: SCORER_ID, role: 'SCORER' });
+
+    const unauthRes = await app.inject({ method: 'GET', url: '/api/v1/teams/my' });
+    expect(unauthRes.statusCode).toBe(401);
+    expect(unauthRes.headers['cache-control']).toBe('no-store');
+
+    const scorerCreate = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: scorerAuth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Scorer Team',
+        organizationName: 'Org',
+        captainName: 'Scorer',
+        captainEmail: 'scorer@fitsixes.lk',
+        captainPhone: '+94774444444',
+      },
+    });
+    expect(scorerCreate.statusCode).toBe(403);
+
+    // Disabled division -> 403 DIVISION_DISABLED
+    const disabledRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        division: 'WOMENS_UNIVERSITY',
+        teamName: 'UoM Women',
+        organizationName: 'UoM',
+        captainName: 'Captain One',
+        captainEmail: 'captain1@acme.lk',
+        captainPhone: '+94771111111',
+      },
+    });
+    expect(disabledRes.statusCode).toBe(403);
+    expect(disabledRes.json().error.code).toBe('DIVISION_DISABLED');
+
+    // Create team successfully and derive feeAmountLkr server-side
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Acme Strikers',
+        organizationName: 'Acme Tech',
+        captainName: 'Captain One',
+        captainEmail: 'captain1@acme.lk',
+        captainPhone: '+94771111111',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    expect(createRes.headers['cache-control']).toBe('no-store');
+    const createdTeam = createRes.json().data;
+    expect(createdTeam.status).toBe('DRAFT');
+    expect(createdTeam.feeAmountLkr).toBe(25000);
+    expect(createdTeam.editionYear).toBe(2026);
+
+    // Case-insensitive duplicate teamName in same (editionYear, division) -> 409
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'acme strikers',
+        organizationName: 'Beta Corp',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    expect(dupRes.statusCode).toBe(409);
+    expect(dupRes.json().error.code).toBe('DUPLICATE_TEAM_NAME');
+    expect(dupRes.json().error.details[0]).toMatchObject({
+      field: 'teamName',
+      issue: 'DUPLICATE_TEAM_NAME',
+    });
+
+    // Enforce MAX_DRAFTS_PER_USER = 5
+    for (let i = 2; i <= 5; i++) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/teams',
+        headers: { authorization: cap1Auth.authorization },
+        payload: {
+          division: 'MENS_INDUSTRY',
+          teamName: `Acme Draft ${i}`,
+          organizationName: 'Acme Tech',
+          captainName: 'Captain One',
+          captainEmail: 'captain1@acme.lk',
+          captainPhone: '+94771111111',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+    }
+
+    const sixthDraft = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Acme Draft 6',
+        organizationName: 'Acme Tech',
+        captainName: 'Captain One',
+        captainEmail: 'captain1@acme.lk',
+        captainPhone: '+94771111111',
+      },
+    });
+    expect(sixthDraft.statusCode).toBe(409);
+    expect(sixthDraft.json().error.code).toBe('MAX_DRAFTS_REACHED');
+
+    // Closed registration window -> 403 REGISTRATION_CLOSED
+    mockStore.eventConfigs[0]!.registrationCloseAt = new Date(Date.now() - 1000);
+    const closedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Late Team',
+        organizationName: 'Beta Corp',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    expect(closedRes.statusCode).toBe(403);
+    expect(closedRes.json().error.code).toBe('REGISTRATION_CLOSED');
+  });
+
+  it('enforces team read/update access, cross-team duplicate player ID 409, and squadLockAt on APPROVED teams', async () => {
+    const cap1Auth = await createBearerAuthHeader({ userId: CAPTAIN_1_ID, role: 'CAPTAIN' });
+    const cap2Auth = await createBearerAuthHeader({ userId: CAPTAIN_2_ID, role: 'CAPTAIN' });
+    const reviewerAuth = await createBearerAuthHeader({ userId: REVIEWER_ID, role: 'REVIEWER' });
+    const adminAuth = await createBearerAuthHeader({ userId: ADMIN_ID, role: 'ADMIN' });
+
+    const t1Res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Alpha Sixers',
+        organizationName: 'Acme Tech',
+        captainName: 'Captain One',
+        captainEmail: 'captain1@acme.lk',
+        captainPhone: '+94771111111',
+      },
+    });
+    const team1Id = t1Res.json().data.id as string;
+
+    // Access control on GET /teams/:teamId
+    const cap2Read = await app.inject({
+      method: 'GET',
+      url: `/api/v1/teams/${team1Id}`,
+      headers: { authorization: cap2Auth.authorization },
+    });
+    expect(cap2Read.statusCode).toBe(403);
+
+    const reviewerRead = await app.inject({
+      method: 'GET',
+      url: `/api/v1/teams/${team1Id}`,
+      headers: { authorization: reviewerAuth.authorization },
+    });
+    expect(reviewerRead.statusCode).toBe(200);
+
+    // Owner updates metadata in DRAFT
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/teams/${team1Id}`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: { teamName: 'Alpha Strikers' },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().data.teamName).toBe('Alpha Strikers');
+
+    // Replace squad with lowercase identifier -> normalized uppercase
+    const squadPlayers = buildValidPlayers('1998abc000');
+    const putSquad1 = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${team1Id}/players`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: { players: squadPlayers },
+    });
+    expect(putSquad1.statusCode).toBe(200);
+    expect(putSquad1.json().data.players[0].identifierNumber).toBe('1998ABC0001');
+
+    // Mark team1 APPROVED so its player IDs block same-division registration
+    mockStore.teams.find((t) => t.id === team1Id)!.status = 'APPROVED';
+
+    // Create team2 in same division and attempt to reuse player 1's identifier -> 409
+    const t2Res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Beta Sixers',
+        organizationName: 'Beta Corp',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    const team2Id = t2Res.json().data.id as string;
+
+    const conflictingSquad = buildValidPlayers('2001000000');
+    conflictingSquad[2]!.identifierNumber = '1998abc0001';
+
+    const dupPlayerRes = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${team2Id}/players`,
+      headers: { authorization: cap2Auth.authorization },
+      payload: { players: conflictingSquad },
+    });
+    expect(dupPlayerRes.statusCode).toBe(409);
+    expect(dupPlayerRes.json().error.code).toBe('DUPLICATE_PLAYER_ID');
+    expect(dupPlayerRes.json().error.details[0]).toMatchObject({
+      field: 'players.2.identifierNumber',
+      issue: 'DUPLICATE_PLAYER_ID',
+    });
+
+    // Same player ID IS allowed in a different division (MENS_UNIVERSITY)
+    const t3Res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'MENS_UNIVERSITY',
+        teamName: 'UoM Sixers',
+        organizationName: 'University of Moratuwa',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    const team3Id = t3Res.json().data.id as string;
+
+    const diffDivSquadRes = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${team3Id}/players`,
+      headers: { authorization: cap2Auth.authorization },
+      payload: { players: conflictingSquad },
+    });
+    expect(diffDivSquadRes.statusCode).toBe(200);
+
+    // Owner cannot update metadata on APPROVED team
+    const blockedPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/teams/${team1Id}`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: { teamName: 'Should Fail' },
+    });
+    expect(blockedPatch.statusCode).toBe(403);
+    expect(blockedPatch.json().error.code).toBe('TEAM_NOT_EDITABLE');
+
+    // Owner CAN edit squad on APPROVED team before squadLockAt
+    mockStore.eventConfigs[0]!.squadLockAt = new Date(Date.now() + 3600_000);
+    const unlockedSquad = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${team1Id}/players`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: { players: buildValidPlayers('1998XYZ000') },
+    });
+    expect(unlockedSquad.statusCode).toBe(200);
+
+    // Owner is BLOCKED from editing squad after squadLockAt; ADMIN can override
+    mockStore.eventConfigs[0]!.squadLockAt = new Date(Date.now() - 1000);
+    const lockedSquad = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${team1Id}/players`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: { players: buildValidPlayers('1998ZZZ000') },
+    });
+    expect(lockedSquad.statusCode).toBe(403);
+    expect(lockedSquad.json().error.code).toBe('SQUAD_LOCKED');
+
+    const adminOverride = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${team1Id}/players`,
+      headers: { authorization: adminAuth.authorization },
+      payload: { players: buildValidPlayers('1998ADM000') },
+    });
+    expect(adminOverride.statusCode).toBe(200);
+  });
+
+  it('handles payment slip presign, magic-byte validation + EXIF stripping, signed download URL, and unverified/capacity submit rules', async () => {
+    const cap1Auth = await createBearerAuthHeader({ userId: CAPTAIN_1_ID, role: 'CAPTAIN' });
+    const cap2Auth = await createBearerAuthHeader({ userId: CAPTAIN_2_ID, role: 'CAPTAIN' });
+    const unverifiedAuth = await createBearerAuthHeader({
+      userId: UNVERIFIED_CAPTAIN_ID,
+      role: 'CAPTAIN',
+      emailVerified: false,
+    });
+    const reviewerAuth = await createBearerAuthHeader({ userId: REVIEWER_ID, role: 'REVIEWER' });
+    const scorerAuth = await createBearerAuthHeader({ userId: SCORER_ID, role: 'SCORER' });
+
+    // Create team for unverified captain -> submit must fail with 403 EMAIL_NOT_VERIFIED
+    const unverifiedTeamRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: unverifiedAuth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Unverified XI',
+        organizationName: 'Gamma Ltd',
+        captainName: 'Unverified Captain',
+        captainEmail: 'unverified@gamma.lk',
+        captainPhone: '+94773333333',
+      },
+    });
+    const unverifiedTeamId = unverifiedTeamRes.json().data.id as string;
+
+    const unverifiedSubmit = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${unverifiedTeamId}/submit`,
+      headers: { authorization: unverifiedAuth.authorization },
+    });
+    expect(unverifiedSubmit.statusCode).toBe(403);
+    expect(unverifiedSubmit.json().error.code).toBe('EMAIL_NOT_VERIFIED');
+
+    // Verified captain creates team
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        division: 'WOMENS_INDUSTRY',
+        teamName: 'Acme Queens',
+        organizationName: 'Acme Tech',
+        captainName: 'Captain One',
+        captainEmail: 'captain1@acme.lk',
+        captainPhone: '+94771111111',
+      },
+    });
+    const teamId = createRes.json().data.id as string;
+
+    // Presign > 5 MB rejected with 413
+    const oversizePresign = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/payment-slips/presign`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        contentType: 'application/pdf',
+        contentLength: 5 * 1024 * 1024 + 1,
+      },
+    });
+    expect(oversizePresign.statusCode).toBe(413);
+    expect(oversizePresign.json().error.code).toBe('PAYLOAD_TOO_LARGE');
+
+    // Valid presign
+    const presignRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/payment-slips/presign`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        contentType: 'image/jpeg',
+        contentLength: 10240,
+      },
+    });
+    expect(presignRes.statusCode).toBe(200);
+    const { stagingKey, expiresIn, uploadUrl } = presignRes.json().data;
+    expect(uploadUrl).toContain('https://');
+    expect(stagingKey).toContain('staging/slips/');
+    expect(expiresIn).toBe(300);
+
+    // Spoofed executable in staging -> 400 UNSUPPORTED_MEDIA_TYPE
+    const spoofKey = 'staging/slips/spoofed-slip.jpg';
+    mockStagingBlobs.set(
+      spoofKey,
+      Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+    );
+    const spoofAttach = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/payment-slips`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        stagingKey: spoofKey,
+        bankName: 'Commercial Bank',
+        paymentMethod: 'BANK_TRANSFER',
+        referenceNumber: 'COMB-SPOOF-1',
+        paidAmountLkr: 20000,
+        paidAt: '2026-11-05T10:00:00Z',
+      },
+    });
+    expect(spoofAttach.statusCode).toBe(400);
+    expect(spoofAttach.json().error.details[0].issue).toBe('UNSUPPORTED_MEDIA_TYPE');
+
+    // Valid JPEG with EXIF in staging -> EXIF stripped, saved to private R2, staging deleted
+    const jpegWithExif = await createSampleJpegBuffer();
+    mockStagingBlobs.set(stagingKey, jpegWithExif);
+
+    const attachRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/payment-slips`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        stagingKey,
+        bankName: 'Commercial Bank',
+        paymentMethod: 'BANK_TRANSFER',
+        referenceNumber: 'COMB-2026-8888',
+        paidAmountLkr: 20000,
+        paidAt: '2026-11-05T10:00:00Z',
+      },
+    });
+    expect(attachRes.statusCode).toBe(201);
+    const slip = attachRes.json().data;
+    expect(slip.status).toBe('PENDING');
+    expect(slip.fileMimeType).toBe('image/jpeg');
+    expect(slip.fileKey).toBeUndefined();
+    expect(mockStagingBlobs.has(stagingKey)).toBe(false);
+    expect(mockUploadedSlips.size).toBe(1);
+    const storedSlipEntry = [...mockUploadedSlips.values()][0]!;
+    const cleanedMeta = await sharp(storedSlipEntry.body).metadata();
+    expect(cleanedMeta.exif).toBeUndefined();
+
+    // Signed download URL permissions: owner + REVIEWER allowed, other CAPTAIN + SCORER forbidden
+    const ownerDownload = await app.inject({
+      method: 'GET',
+      url: `/api/v1/payment-slips/${slip.id}/download-url`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(ownerDownload.statusCode).toBe(200);
+    expect(ownerDownload.headers['cache-control']).toBe('no-store');
+    expect(ownerDownload.json().data.expiresIn).toBe(60);
+
+    const reviewerDownload = await app.inject({
+      method: 'GET',
+      url: `/api/v1/payment-slips/${slip.id}/download-url`,
+      headers: { authorization: reviewerAuth.authorization },
+    });
+    expect(reviewerDownload.statusCode).toBe(200);
+
+    const cap2Download = await app.inject({
+      method: 'GET',
+      url: `/api/v1/payment-slips/${slip.id}/download-url`,
+      headers: { authorization: cap2Auth.authorization },
+    });
+    expect(cap2Download.statusCode).toBe(403);
+
+    const scorerDownload = await app.inject({
+      method: 'GET',
+      url: `/api/v1/payment-slips/${slip.id}/download-url`,
+      headers: { authorization: scorerAuth.authorization },
+    });
+    expect(scorerDownload.statusCode).toBe(403);
+
+    // Submit without squad fails
+    const noSquadSubmit = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/submit`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(noSquadSubmit.statusCode).toBe(400);
+
+    // Add valid squad and submit -> PENDING_VERIFICATION + audit log + email
+    await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${teamId}/players`,
+      headers: { authorization: cap1Auth.authorization },
+      payload: { players: buildValidPlayers('1997QUEENS') },
+    });
+
+    const submitRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/submit`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(submitRes.statusCode).toBe(200);
+    expect(submitRes.json().data.status).toBe('PENDING_VERIFICATION');
+    expect(submitRes.json().data.submittedAt).toBeTruthy();
+    expect(mockStore.auditLogs.some((a) => a.action === 'TEAM_SUBMITTED' && a.entityId === teamId)).toBe(true);
+    expect(mockSendTeamSubmittedEmail).toHaveBeenCalledTimes(1);
+
+    // GET /api/v1/teams/my returns teams with players & sanitized slips
+    const myTeamsRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/teams/my',
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(myTeamsRes.statusCode).toBe(200);
+    expect(myTeamsRes.json().data).toHaveLength(1);
+    expect(myTeamsRes.json().data[0].players).toHaveLength(6);
+    expect(myTeamsRes.json().data[0].paymentSlips).toHaveLength(1);
+    expect(myTeamsRes.json().data[0].paymentSlips[0].fileKey).toBeUndefined();
+
+    // Division full capacity check: set WOMENS_INDUSTRY maxTeams = 1, cap2 creates & tries to submit
+    mockStore.eventConfigs[0]!.divisionsConfig.WOMENS_INDUSTRY.maxTeams = 1;
+    const cap2TeamRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'WOMENS_INDUSTRY',
+        teamName: 'Beta Queens',
+        organizationName: 'Beta Corp',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    const cap2TeamId = cap2TeamRes.json().data.id as string;
+
+    await app.inject({
+      method: 'PUT',
+      url: `/api/v1/teams/${cap2TeamId}/players`,
+      headers: { authorization: cap2Auth.authorization },
+      payload: { players: buildValidPlayers('1996BETAQ') },
+    });
+
+    const cap2Pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n', 'utf8');
+    mockStagingBlobs.set('staging/slips/cap2-slip.pdf', cap2Pdf);
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${cap2TeamId}/payment-slips`,
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        stagingKey: 'staging/slips/cap2-slip.pdf',
+        bankName: 'Sampath Bank',
+        paymentMethod: 'ONLINE_TRANSFER',
+        referenceNumber: 'SAMP-2026-01',
+        paidAmountLkr: 20000,
+        paidAt: '2026-11-05T11:00:00Z',
+      },
+    });
+
+    const divisionFullRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${cap2TeamId}/submit`,
+      headers: { authorization: cap2Auth.authorization },
+    });
+    expect(divisionFullRes.statusCode).toBe(409);
+    expect(divisionFullRes.json().error.code).toBe('DIVISION_FULL');
+
+    // With allowWaitlist = true -> transitions to WAITLISTED
+    mockStore.eventConfigs[0]!.divisionsConfig.WOMENS_INDUSTRY.allowWaitlist = true;
+    const waitlistedRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${cap2TeamId}/submit`,
+      headers: { authorization: cap2Auth.authorization },
+    });
+    expect(waitlistedRes.statusCode).toBe(200);
+    expect(waitlistedRes.json().data.status).toBe('WAITLISTED');
+  });
+
+  it('enforces PAYMENT_SLIP_UPLOAD rate limit (10 / 1hr per userId -> 429)', async () => {
+    const cap2Auth = await createBearerAuthHeader({ userId: CAPTAIN_2_ID, role: 'CAPTAIN' });
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Rate Limit XI',
+        organizationName: 'Beta Corp',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    const teamId = createRes.json().data.id as string;
+
+    for (let i = 0; i < 10; i++) {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/teams/${teamId}/payment-slips/presign`,
+        headers: { authorization: cap2Auth.authorization },
+        payload: {
+          contentType: 'image/png',
+          contentLength: 4096,
+        },
+      });
+      expect(res.statusCode).toBe(200);
+    }
+
+    const eleventhRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/payment-slips/presign`,
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        contentType: 'image/png',
+        contentLength: 4096,
+      },
+    });
+    expect(eleventhRes.statusCode).toBe(429);
+    expect(eleventhRes.json().error.code).toBe('RATE_LIMIT_EXCEEDED');
+  });
+});

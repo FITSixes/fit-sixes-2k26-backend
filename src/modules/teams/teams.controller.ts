@@ -1,18 +1,29 @@
 import { isIP } from 'node:net';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { AuthError } from '../../lib/errors.js';
+import { AuthError, ValidationError } from '../../lib/errors.js';
 import { created, success } from '../../lib/response.js';
-import type {
-  CreateTeamBody,
-  PutPlayersBody,
-  TeamIdParams,
-  UpdateTeamBody,
+import {
+  attachSlipMetadataSchema,
+  attachSlipSchema,
+  type CreateTeamBody,
+  type PresignSlipBody,
+  type PutPlayersBody,
+  type SlipIdParams,
+  type TeamIdParams,
+  type UpdateTeamBody,
 } from './teams.schemas.js';
+import {
+  attachPaymentSlipFromBuffer,
+  attachPaymentSlipFromStaging,
+  getSlipDownloadUrl,
+  presignPaymentSlip,
+} from './slips.service.js';
 import {
   createTeam,
   getTeamById,
   listMyTeams,
   replaceSquad,
+  submitTeam,
   updateTeam,
   type TeamActor,
 } from './teams.service.js';
@@ -84,5 +95,90 @@ export async function replaceSquadHandler(
     actor.role,
     request.body.players,
   );
+  return success(reply, result);
+}
+
+export async function presignSlipHandler(
+  request: FastifyRequest<{ Params: TeamIdParams; Body: PresignSlipBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractTeamActor(request);
+  const result = await presignPaymentSlip(request.params.teamId, actor, request.body);
+  return success(reply, result);
+}
+
+export async function attachSlipHandler(
+  request: FastifyRequest<{ Params: TeamIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractTeamActor(request);
+
+  if (request.isMultipart()) {
+    const fields: Record<string, unknown> = {};
+    let fileBuffer: Buffer | undefined;
+
+    for await (const part of request.parts()) {
+      if (part.type === 'file') {
+        fileBuffer = await part.toBuffer();
+        if (part.file.truncated) {
+          throw new ValidationError('Uploaded file exceeds maximum allowed size', [
+            { field: 'file', issue: 'FILE_TOO_LARGE', message: 'File exceeded multipart limit' },
+          ]);
+        }
+      } else {
+        fields[part.fieldname] = part.value;
+      }
+    }
+
+    if (!fileBuffer) {
+      throw new ValidationError('Payment slip file is required for multipart upload', [
+        {
+          field: 'file',
+          issue: 'REQUIRED',
+          message: 'Multipart request must include a payment slip file part',
+        },
+      ]);
+    }
+
+    const metadata = attachSlipMetadataSchema.parse(fields);
+    const slip = await attachPaymentSlipFromBuffer(
+      request.params.teamId,
+      actor,
+      metadata,
+      fileBuffer,
+    );
+    return created(reply, slip);
+  }
+
+  const body = attachSlipSchema.parse(request.body);
+  const slip = await attachPaymentSlipFromStaging(
+    request.params.teamId,
+    actor,
+    body,
+    request.log,
+  );
+  return created(reply, slip);
+}
+
+export async function submitTeamHandler(
+  request: FastifyRequest<{ Params: TeamIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractTeamActor(request);
+  const team = await submitTeam(
+    request.params.teamId,
+    actor.userId,
+    actor.ipAddress ?? null,
+    actor.role,
+  );
+  return success(reply, team);
+}
+
+export async function getSlipDownloadUrlHandler(
+  request: FastifyRequest<{ Params: SlipIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractTeamActor(request);
+  const result = await getSlipDownloadUrl(request.params.slipId, actor);
   return success(reply, result);
 }

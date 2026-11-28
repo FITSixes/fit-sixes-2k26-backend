@@ -19,6 +19,8 @@ import {
   ValidationError,
   type ErrorDetail,
 } from '../../lib/errors.js';
+import { writeAuditLog } from '../../services/audit.service.js';
+import { sendTeamSubmittedEmail } from '../../services/email.service.js';
 import type { CreateTeamBody, PlayerInput, UpdateTeamBody } from './teams.schemas.js';
 
 export const MAX_DRAFTS_PER_USER = 5;
@@ -47,7 +49,7 @@ export interface NormalizedPlayerRecord {
   identifierType: PlayerInput['identifierType'];
   identifierNumber: string;
   jerseyNumber: number | null;
-  tshirtSize: PlayerInput['tshirtSize'] extends infer T ? Exclude<T, undefined> : null;
+  tshirtSize: string | null;
 }
 
 export function isUniqueViolation(error: unknown): boolean {
@@ -154,7 +156,7 @@ function normalizeSquadInput(
     identifierType: PlayerInput['identifierType'];
     identifierNumber: string;
     jerseyNumber?: number | null;
-    tshirtSize?: PlayerInput['tshirtSize'];
+    tshirtSize?: string | null;
   }>,
 ): NormalizedPlayerRecord[] {
   return playersInput.map((player, index) => ({
@@ -179,7 +181,7 @@ export function validateSquadStructure(
     identifierType: PlayerInput['identifierType'];
     identifierNumber: string;
     jerseyNumber?: number | null;
-    tshirtSize?: PlayerInput['tshirtSize'];
+    tshirtSize?: string | null;
   }>,
   divisionRule: Pick<DivisionRuleConfig, 'minSquadSize' | 'maxSquadSize'>,
 ): NormalizedPlayerRecord[] {
@@ -666,4 +668,171 @@ export async function replaceSquad(
       players: insertedPlayers,
     };
   });
+}
+
+/**
+ * Submits a team registration atomically under a division advisory lock, validates squad and payment slip,
+ * transitions status to PENDING_VERIFICATION (or WAITLISTED), logs TEAM_SUBMITTED, and emails the captain.
+ */
+export async function submitTeam(
+  teamId: string,
+  userId: string,
+  ipAddress: string | null,
+  role: UserRole = 'CAPTAIN',
+): Promise<TeamWithDetails> {
+  const { updatedTeam, teamPlayers, teamSlips } = await withTransaction(async (tx) => {
+    const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+    if (!team) {
+      throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+    }
+
+    assertTeamAccess(team, { userId, role, ipAddress });
+
+    if (team.status !== 'DRAFT' && team.status !== 'CHANGES_REQUESTED') {
+      throw new ConflictError(
+        'Team can only be submitted from DRAFT or CHANGES_REQUESTED status',
+        [
+          {
+            field: 'status',
+            issue: 'INVALID_TEAM_STATUS',
+            message: `Cannot submit team while status is ${team.status}`,
+          },
+        ],
+        'INVALID_TEAM_STATUS',
+      );
+    }
+
+    const now = new Date();
+    const config = await getEventConfigForEdition(tx, team.editionYear);
+    assertRegistrationWindowOpen(config, now);
+    const divisionRule = getEnabledDivisionRule(config, team.division);
+
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`${team.editionYear}:${team.division}`}))`,
+    );
+
+    const [squadRows, slipRows] = await Promise.all([
+      tx
+        .select()
+        .from(players)
+        .where(eq(players.teamId, teamId))
+        .orderBy(desc(players.isCaptain), asc(players.isSubstitute), asc(players.createdAt)),
+      tx
+        .select()
+        .from(paymentSlips)
+        .where(eq(paymentSlips.teamId, teamId))
+        .orderBy(desc(paymentSlips.createdAt)),
+    ]);
+
+    const normalizedPlayers = validateSquadStructure(squadRows, divisionRule);
+
+    await assertNoCrossTeamPlayerConflicts(tx, {
+      teamId: team.id,
+      editionYear: team.editionYear,
+      division: team.division,
+      normalizedPlayers,
+    });
+
+    const hasValidSlip = slipRows.some((slip) => slip.status !== 'REJECTED');
+    if (!hasValidSlip) {
+      throw new ValidationError(
+        'At least one non-rejected payment slip is required before submitting',
+        [
+          {
+            field: 'paymentSlips',
+            issue: 'PAYMENT_SLIP_REQUIRED',
+            message: 'Upload a payment slip before submitting your team',
+          },
+        ],
+      );
+    }
+
+    const [capacityRow] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(teams)
+      .where(
+        and(
+          eq(teams.editionYear, team.editionYear),
+          eq(teams.division, team.division),
+          inArray(teams.status, ['APPROVED', 'PENDING_VERIFICATION']),
+          ne(teams.id, team.id),
+        ),
+      );
+
+    const occupiedSlots = capacityRow?.count ?? 0;
+    let nextStatus: Team['status'] = 'PENDING_VERIFICATION';
+
+    if (occupiedSlots >= divisionRule.maxTeams) {
+      if (divisionRule.allowWaitlist === true) {
+        nextStatus = 'WAITLISTED';
+      } else {
+        throw new ConflictError(
+          'This division has reached maximum team capacity',
+          [
+            {
+              field: 'division',
+              issue: 'DIVISION_FULL',
+              message: 'Maximum team capacity reached for this division',
+            },
+          ],
+          'DIVISION_FULL',
+        );
+      }
+    }
+
+    const [savedTeam] = await tx
+      .update(teams)
+      .set({
+        status: nextStatus,
+        submittedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(teams.id, teamId))
+      .returning();
+
+    if (!savedTeam) {
+      throw new Error('Failed to update submitted team status');
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: userId,
+        action: 'TEAM_SUBMITTED',
+        entityType: 'team',
+        entityId: team.id,
+        beforeState: { status: team.status },
+        afterState: {
+          status: nextStatus,
+          submittedAt: now.toISOString(),
+          playerCount: squadRows.length,
+        },
+        ipAddress,
+      },
+      tx,
+    );
+
+    return {
+      updatedTeam: savedTeam,
+      teamPlayers: squadRows,
+      teamSlips: slipRows,
+    };
+  });
+
+  try {
+    await sendTeamSubmittedEmail({
+      to: updatedTeam.captainEmail,
+      captainName: updatedTeam.captainName,
+      teamName: updatedTeam.teamName,
+      division: updatedTeam.division,
+    });
+  } catch {
+    // Email delivery failures must not roll back a committed registration submission
+  }
+
+  return {
+    ...updatedTeam,
+    players: teamPlayers,
+    paymentSlips: teamSlips.map(toPublicPaymentSlip),
+  };
 }
