@@ -34,6 +34,8 @@ const envSchema = z.object({
     : z.string().min(32, 'COOKIE_SECRET must be at least 32 characters'),
   JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
+  COOKIE_SAME_SITE: z.enum(['lax', 'none']).default('lax'),
+  COOKIE_DOMAIN: optionalString,
 
   FRONTEND_URL: z.string().url().default('http://localhost:3000'),
   CORS_ORIGIN: z.string().default('http://localhost:3000'),
