@@ -11,13 +11,18 @@ export * from './media-assets.js';
 export * from './site-stats.js';
 export * from './announcements.js';
 export * from './audit-logs.js';
+export * from './teams.js';
+export * from './players.js';
+export * from './payment-slips.js';
 
-import { users } from './users.js';
-import { sessions } from './sessions.js';
-import { emailTokens } from './email-tokens.js';
-import { eventConfigs } from './event-configs.js';
 import { announcements } from './announcements.js';
 import { auditLogs } from './audit-logs.js';
+import { emailTokens } from './email-tokens.js';
+import { eventConfigs } from './event-configs.js';
+import { paymentSlips } from './payment-slips.js';
+import { sessions } from './sessions.js';
+import { teams } from './teams.js';
+import { users } from './users.js';
 
 export const usersRelations = relations(users, ({ many }) => ({
   sessions: many(sessions),
@@ -25,6 +30,10 @@ export const usersRelations = relations(users, ({ many }) => ({
   updatedEventConfigs: many(eventConfigs),
   announcements: many(announcements),
   auditLogs: many(auditLogs),
+  captainedTeams: many(teams, { relationName: 'teamCaptain' }),
+  reviewedTeams: many(teams, { relationName: 'teamReviewer' }),
+  uploadedPaymentSlips: many(paymentSlips, { relationName: 'slipUploader' }),
+  reviewedPaymentSlips: many(paymentSlips, { relationName: 'slipReviewer' }),
 }));
 
 export const sessionsRelations = relations(sessions, ({ one }) => ({

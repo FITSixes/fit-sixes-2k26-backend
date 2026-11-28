@@ -20,6 +20,7 @@ export interface DivisionRuleConfig {
   minSquadSize: number;
   maxSquadSize: number;
   oversPerInnings: number;
+  allowWaitlist?: boolean;
 }
 
 export type DivisionKey =
