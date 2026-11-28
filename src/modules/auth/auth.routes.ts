@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { RATE_LIMIT_PRESETS } from '../../config/constants.js';
+import { RateLimitError } from '../../lib/errors.js';
 import { authenticate } from '../../middleware/authenticate.js';
 import {
   forgotPasswordHandler,
@@ -31,6 +32,14 @@ function ipPlusEmailKeyGenerator(request: FastifyRequest): string {
   return `${request.ip}:${normalizedEmail}`;
 }
 
+function authRateLimitErrorBuilder(_request: FastifyRequest, context: { ttl: number }) {
+  const retryAfter = Math.max(1, Math.ceil(context.ttl / 1000));
+  return new RateLimitError(
+    `Rate limit exceeded. Retry in ${retryAfter} seconds.`,
+    retryAfter,
+  );
+}
+
 export const authRoutes: FastifyPluginAsync = async (app) => {
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
 
@@ -43,6 +52,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         ...RATE_LIMIT_PRESETS.AUTH_STRICT,
         hook: 'preHandler',
         keyGenerator: ipPlusEmailKeyGenerator,
+        errorResponseBuilder: authRateLimitErrorBuilder,
       },
     },
     handler: signupHandler,
@@ -57,6 +67,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         ...RATE_LIMIT_PRESETS.AUTH_STRICT,
         hook: 'preHandler',
         keyGenerator: ipPlusEmailKeyGenerator,
+        errorResponseBuilder: authRateLimitErrorBuilder,
       },
     },
     handler: loginHandler,
@@ -66,6 +77,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     config: {
       rateLimit: {
         ...RATE_LIMIT_PRESETS.PUBLIC_READ,
+        errorResponseBuilder: authRateLimitErrorBuilder,
       },
     },
     handler: refreshHandler,
@@ -90,6 +102,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         ...RATE_LIMIT_PRESETS.RESEND_VERIFICATION,
         hook: 'preHandler',
         keyGenerator: (request: FastifyRequest) => request.user?.id ?? request.ip,
+        errorResponseBuilder: authRateLimitErrorBuilder,
       },
     },
     handler: resendVerificationHandler,
@@ -104,6 +117,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         ...RATE_LIMIT_PRESETS.AUTH_STRICT,
         hook: 'preHandler',
         keyGenerator: ipPlusEmailKeyGenerator,
+        errorResponseBuilder: authRateLimitErrorBuilder,
       },
     },
     handler: forgotPasswordHandler,
