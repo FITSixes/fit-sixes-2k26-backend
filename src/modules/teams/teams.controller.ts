@@ -22,9 +22,11 @@ import {
   createTeam,
   getTeamById,
   listMyTeams,
+  listTeamAnnouncements,
   replaceSquad,
   submitTeam,
   updateTeam,
+  withdrawTeam,
   type TeamActor,
 } from './teams.service.js';
 
@@ -55,6 +57,14 @@ export async function listMyTeamsHandler(
   const actor = extractTeamActor(request);
   const myTeams = await listMyTeams(actor.userId);
   return success(reply, myTeams);
+}
+
+export async function listTeamAnnouncementsHandler(
+  _request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const items = await listTeamAnnouncements();
+  return success(reply, items);
 }
 
 export async function createTeamHandler(
@@ -171,6 +181,15 @@ export async function submitTeamHandler(
     actor.ipAddress ?? null,
     actor.role,
   );
+  return success(reply, team);
+}
+
+export async function withdrawTeamHandler(
+  request: FastifyRequest<{ Params: TeamIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractTeamActor(request);
+  const team = await withdrawTeam(request.params.teamId, actor);
   return success(reply, team);
 }
 

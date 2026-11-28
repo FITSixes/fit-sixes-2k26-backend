@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import type { UserRole } from '../../config/constants.js';
 import { db, withTransaction, type Database, type TransactionDatabase } from '../../db/index.js';
 import {
+  announcements,
   eventConfigs,
   paymentSlips,
   players,
@@ -21,9 +22,21 @@ import {
 } from '../../lib/errors.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import { sendTeamSubmittedEmail } from '../../services/email.service.js';
+import {
+  buildActiveAnnouncementWhere,
+  mapToPublicAnnouncement,
+  type PublicAnnouncement,
+} from '../public/public.service.js';
 import type { CreateTeamBody, PlayerInput, UpdateTeamBody } from './teams.schemas.js';
 
 export const MAX_DRAFTS_PER_USER = 5;
+
+const CAPTAIN_WITHDRAWABLE_STATUSES = new Set<Team['status']>([
+  'DRAFT',
+  'CHANGES_REQUESTED',
+  'WAITLISTED',
+  'PENDING_VERIFICATION',
+]);
 
 export type TeamsDbClient = Database | TransactionDatabase;
 
@@ -342,16 +355,10 @@ async function assertTeamNameAvailable(
   }
 }
 
-export async function loadTeamDetails(
+async function loadTeamRelations(
   teamId: string,
   client: TeamsDbClient = db,
-): Promise<TeamWithDetails> {
-  const [team] = await client.select().from(teams).where(eq(teams.id, teamId)).limit(1);
-
-  if (!team) {
-    throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
-  }
-
+): Promise<{ teamPlayers: Player[]; teamSlips: PaymentSlip[] }> {
   const [teamPlayers, teamSlips] = await Promise.all([
     client
       .select()
@@ -364,6 +371,21 @@ export async function loadTeamDetails(
       .where(eq(paymentSlips.teamId, teamId))
       .orderBy(desc(paymentSlips.createdAt)),
   ]);
+
+  return { teamPlayers, teamSlips };
+}
+
+export async function loadTeamDetails(
+  teamId: string,
+  client: TeamsDbClient = db,
+): Promise<TeamWithDetails> {
+  const [team] = await client.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+  if (!team) {
+    throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+  }
+
+  const { teamPlayers, teamSlips } = await loadTeamRelations(teamId, client);
 
   return {
     ...team,
@@ -835,4 +857,92 @@ export async function submitTeam(
     players: teamPlayers,
     paymentSlips: teamSlips.map(toPublicPaymentSlip),
   };
+}
+
+/**
+ * Lists published, non-expired announcements targeted at CAPTAINS or ALL, ordered by pinned state and recency.
+ */
+export async function listTeamAnnouncements(): Promise<PublicAnnouncement[]> {
+  const now = new Date();
+
+  const rows = await db
+    .select()
+    .from(announcements)
+    .where(buildActiveAnnouncementWhere(now, ['CAPTAINS', 'ALL']))
+    .orderBy(
+      desc(announcements.isPinned),
+      desc(announcements.publishedAt),
+      desc(announcements.createdAt),
+    );
+
+  return rows.map(mapToPublicAnnouncement);
+}
+
+/**
+ * Withdraws a team registration, releasing its partial unique name and division slot and writing a TEAM_WITHDRAWN audit log.
+ * Owners can withdraw DRAFT, CHANGES_REQUESTED, WAITLISTED, or PENDING_VERIFICATION teams; ADMINs can withdraw any non-withdrawn team.
+ */
+export async function withdrawTeam(teamId: string, actor: TeamActor): Promise<TeamWithDetails> {
+  return withTransaction(async (tx) => {
+    const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+    if (!team) {
+      throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+    }
+
+    assertTeamAccess(team, actor);
+
+    const canWithdraw =
+      team.status !== 'WITHDRAWN' &&
+      (actor.role === 'ADMIN' || CAPTAIN_WITHDRAWABLE_STATUSES.has(team.status));
+
+    if (!canWithdraw) {
+      throw new ConflictError(
+        `Team in status ${team.status} cannot be withdrawn`,
+        [
+          {
+            field: 'status',
+            issue: 'INVALID_TEAM_STATE',
+            message: `Cannot withdraw team while status is ${team.status}`,
+          },
+        ],
+        'INVALID_TEAM_STATE',
+      );
+    }
+
+    const now = new Date();
+    const [savedTeam] = await tx
+      .update(teams)
+      .set({
+        status: 'WITHDRAWN',
+        updatedAt: now,
+      })
+      .where(eq(teams.id, teamId))
+      .returning();
+
+    if (!savedTeam) {
+      throw new Error('Failed to update withdrawn team status');
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: actor.userId,
+        action: 'TEAM_WITHDRAWN',
+        entityType: 'team',
+        entityId: team.id,
+        beforeState: { status: team.status },
+        afterState: { status: 'WITHDRAWN' },
+        ipAddress: actor.ipAddress ?? null,
+      },
+      tx,
+    );
+
+    const { teamPlayers, teamSlips } = await loadTeamRelations(teamId, tx);
+
+    return {
+      ...savedTeam,
+      players: teamPlayers,
+      paymentSlips: teamSlips.map(toPublicPaymentSlip),
+    };
+  });
 }
