@@ -15,6 +15,20 @@
       "when": 1795872305570,
       "tag": "0001_add_check_constraints",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795882447240,
+      "tag": "0002_phase2_registration",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795882466676,
+      "tag": "0003_phase2_check_constraints",
+      "breakpoints": true
     }
   ]
 }
