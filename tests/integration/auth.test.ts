@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { COOKIE_NAMES } from '../../src/config/constants.js';
+import { env, loadEnv } from '../../src/config/env.js';
 import type * as emailServiceModule from '../../src/services/email.service.js';
 import { createInMemoryAuthDb, extractCookies } from '../helpers/auth.js';
 
@@ -47,9 +48,19 @@ describe('Auth integration (/api/v1/auth/*)', () => {
     await app.close();
   });
 
+  const originalNodeEnv = env.NODE_ENV;
+  const originalSameSite = env.COOKIE_SAME_SITE;
+  const originalDomain = env.COOKIE_DOMAIN;
+
   beforeEach(() => {
     mockAuthDb.reset();
     capturedEmails.length = 0;
+  });
+
+  afterEach(() => {
+    env.NODE_ENV = originalNodeEnv;
+    env.COOKIE_SAME_SITE = originalSameSite;
+    env.COOKIE_DOMAIN = originalDomain;
   });
 
   async function signupCaptain(email = 'captain@uom.lk', password = 'Password123') {
@@ -358,5 +369,152 @@ describe('Auth integration (/api/v1/auth/*)', () => {
     });
     expect(loginRes.statusCode).toBe(401);
     expect(loginRes.json().error.code).toBe('ACCOUNT_DEACTIVATED');
+  });
+
+  describe('cookie flags (COOKIE_SAME_SITE & COOKIE_DOMAIN)', () => {
+    it('defaults COOKIE_SAME_SITE to lax and COOKIE_DOMAIN to undefined in loadEnv', () => {
+      const baseEnv = {
+        NODE_ENV: 'test',
+        DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/fitsixes_test',
+        JWT_SECRET: 'test-jwt-secret-key-that-is-at-least-32-chars',
+        COOKIE_SECRET: 'test-cookie-secret-key-that-is-at-least-32-chars',
+      };
+
+      const defaults = loadEnv(baseEnv);
+      expect(defaults.COOKIE_SAME_SITE).toBe('lax');
+      expect(defaults.COOKIE_DOMAIN).toBeUndefined();
+
+      const custom = loadEnv({
+        ...baseEnv,
+        COOKIE_SAME_SITE: 'none',
+        COOKIE_DOMAIN: '  .fitsixes.lk  ',
+      });
+      expect(custom.COOKIE_SAME_SITE).toBe('none');
+      expect(custom.COOKIE_DOMAIN).toBe('.fitsixes.lk');
+
+      const blankDomain = loadEnv({
+        ...baseEnv,
+        COOKIE_DOMAIN: '   ',
+      });
+      expect(blankDomain.COOKIE_DOMAIN).toBeUndefined();
+
+      expect(() =>
+        loadEnv({
+          ...baseEnv,
+          COOKIE_SAME_SITE: 'strict',
+        }),
+      ).toThrow(/Invalid environment configuration/);
+    });
+
+    it('sets SameSite=Lax without Secure or Domain by default on login, refresh, and logout', async () => {
+      await signupCaptain('lax-cookie@uom.lk', 'Password123');
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: 'lax-cookie@uom.lk', password: 'Password123' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+
+      const loginCookies = extractCookies(loginRes);
+      const accessCookie = loginCookies[COOKIE_NAMES.ACCESS]!;
+      const refreshCookie = loginCookies[COOKIE_NAMES.REFRESH]!;
+      expect(accessCookie.raw).toContain('SameSite=Lax');
+      expect(accessCookie.raw).not.toContain('Secure');
+      expect(accessCookie.raw).not.toContain('Domain=');
+      expect(refreshCookie.raw).toContain('SameSite=Lax');
+      expect(refreshCookie.raw).not.toContain('Secure');
+      expect(refreshCookie.raw).not.toContain('Domain=');
+
+      const refreshRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `${COOKIE_NAMES.REFRESH}=${refreshCookie.value}` },
+      });
+      expect(refreshRes.statusCode).toBe(200);
+
+      const refreshCookies = extractCookies(refreshRes);
+      expect(refreshCookies[COOKIE_NAMES.ACCESS]!.raw).toContain('SameSite=Lax');
+      expect(refreshCookies[COOKIE_NAMES.ACCESS]!.raw).not.toContain('Secure');
+      expect(refreshCookies[COOKIE_NAMES.REFRESH]!.raw).toContain('SameSite=Lax');
+      expect(refreshCookies[COOKIE_NAMES.REFRESH]!.raw).not.toContain('Secure');
+
+      const logoutRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: {
+          cookie: `${COOKIE_NAMES.ACCESS}=${refreshCookies[COOKIE_NAMES.ACCESS]!.value}; ${COOKIE_NAMES.REFRESH}=${refreshCookies[COOKIE_NAMES.REFRESH]!.value}`,
+        },
+      });
+      expect(logoutRes.statusCode).toBe(204);
+
+      const logoutCookies = extractCookies(logoutRes);
+      expect(logoutCookies[COOKIE_NAMES.ACCESS]!.raw).toContain('SameSite=Lax');
+      expect(logoutCookies[COOKIE_NAMES.ACCESS]!.raw).not.toContain('Secure');
+      expect(logoutCookies[COOKIE_NAMES.ACCESS]!.raw).not.toContain('Domain=');
+      expect(logoutCookies[COOKIE_NAMES.REFRESH]!.raw).toContain('SameSite=Lax');
+      expect(logoutCookies[COOKIE_NAMES.REFRESH]!.raw).not.toContain('Secure');
+      expect(logoutCookies[COOKIE_NAMES.REFRESH]!.raw).not.toContain('Domain=');
+    });
+
+    it('sets SameSite=None, Secure, and Domain when COOKIE_SAME_SITE=none and COOKIE_DOMAIN is set', async () => {
+      env.NODE_ENV = 'development';
+      env.COOKIE_SAME_SITE = 'none';
+      env.COOKIE_DOMAIN = '.fitsixes.lk';
+
+      await signupCaptain('cross-site@uom.lk', 'Password123');
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: 'cross-site@uom.lk', password: 'Password123' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+
+      const loginCookies = extractCookies(loginRes);
+      for (const cookie of [
+        loginCookies[COOKIE_NAMES.ACCESS]!,
+        loginCookies[COOKIE_NAMES.REFRESH]!,
+      ]) {
+        expect(cookie.raw).toContain('HttpOnly');
+        expect(cookie.raw).toContain('SameSite=None');
+        expect(cookie.raw).toContain('Secure');
+        expect(cookie.raw).toContain('Domain=.fitsixes.lk');
+      }
+
+      const refreshRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `${COOKIE_NAMES.REFRESH}=${loginCookies[COOKIE_NAMES.REFRESH]!.value}` },
+      });
+      expect(refreshRes.statusCode).toBe(200);
+
+      const refreshCookies = extractCookies(refreshRes);
+      for (const cookie of [
+        refreshCookies[COOKIE_NAMES.ACCESS]!,
+        refreshCookies[COOKIE_NAMES.REFRESH]!,
+      ]) {
+        expect(cookie.raw).toContain('SameSite=None');
+        expect(cookie.raw).toContain('Secure');
+        expect(cookie.raw).toContain('Domain=.fitsixes.lk');
+      }
+
+      const logoutRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: {
+          cookie: `${COOKIE_NAMES.ACCESS}=${refreshCookies[COOKIE_NAMES.ACCESS]!.value}; ${COOKIE_NAMES.REFRESH}=${refreshCookies[COOKIE_NAMES.REFRESH]!.value}`,
+        },
+      });
+      expect(logoutRes.statusCode).toBe(204);
+
+      const logoutCookies = extractCookies(logoutRes);
+      for (const cookie of [
+        logoutCookies[COOKIE_NAMES.ACCESS]!,
+        logoutCookies[COOKIE_NAMES.REFRESH]!,
+      ]) {
+        expect(cookie.raw).toContain('SameSite=None');
+        expect(cookie.raw).toContain('Secure');
+        expect(cookie.raw).toContain('Domain=.fitsixes.lk');
+      }
+    });
   });
 });
