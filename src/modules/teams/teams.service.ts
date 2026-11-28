@@ -1,0 +1,838 @@
+import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import type { UserRole } from '../../config/constants.js';
+import { db, withTransaction, type Database, type TransactionDatabase } from '../../db/index.js';
+import {
+  eventConfigs,
+  paymentSlips,
+  players,
+  teams,
+  type DivisionRuleConfig,
+  type EventConfig,
+  type PaymentSlip,
+  type Player,
+  type Team,
+} from '../../db/schema/index.js';
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+  type ErrorDetail,
+} from '../../lib/errors.js';
+import { writeAuditLog } from '../../services/audit.service.js';
+import { sendTeamSubmittedEmail } from '../../services/email.service.js';
+import type { CreateTeamBody, PlayerInput, UpdateTeamBody } from './teams.schemas.js';
+
+export const MAX_DRAFTS_PER_USER = 5;
+
+export type TeamsDbClient = Database | TransactionDatabase;
+
+export interface TeamActor {
+  userId: string;
+  role: UserRole;
+  ipAddress?: string | null;
+}
+
+export type PublicPaymentSlip = Omit<PaymentSlip, 'fileKey'>;
+
+export interface TeamWithDetails extends Team {
+  players: Player[];
+  paymentSlips: PublicPaymentSlip[];
+}
+
+export interface NormalizedPlayerRecord {
+  index: number;
+  fullName: string;
+  role: PlayerInput['role'];
+  isCaptain: boolean;
+  isSubstitute: boolean;
+  identifierType: PlayerInput['identifierType'];
+  identifierNumber: string;
+  jerseyNumber: number | null;
+  tshirtSize: string | null;
+}
+
+export function isUniqueViolation(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: string }).code === '23505'
+  );
+}
+
+export function toPublicPaymentSlip(slip: PaymentSlip): PublicPaymentSlip {
+  const { fileKey: _fileKey, ...rest } = slip;
+  return rest;
+}
+
+export function assertTeamAccess(
+  team: Team,
+  actor: TeamActor,
+  options: { allowReviewer?: boolean } = {},
+): void {
+  if (actor.role === 'ADMIN') {
+    return;
+  }
+  if (options.allowReviewer && actor.role === 'REVIEWER') {
+    return;
+  }
+  if (team.captainUserId === actor.userId) {
+    return;
+  }
+
+  throw new ForbiddenError('You do not have permission to access this team', 'FORBIDDEN');
+}
+
+export async function getActiveEventConfig(client: TeamsDbClient = db): Promise<EventConfig> {
+  const [config] = await client
+    .select()
+    .from(eventConfigs)
+    .where(eq(eventConfigs.isActive, true))
+    .limit(1);
+
+  if (!config) {
+    throw new NotFoundError('Active event configuration not found', 'EVENT_CONFIG_NOT_FOUND');
+  }
+
+  return config;
+}
+
+export async function getEventConfigForEdition(
+  client: TeamsDbClient,
+  editionYear: number,
+): Promise<EventConfig> {
+  const [editionConfig] = await client
+    .select()
+    .from(eventConfigs)
+    .where(eq(eventConfigs.editionYear, editionYear))
+    .limit(1);
+
+  if (editionConfig) {
+    return editionConfig;
+  }
+
+  return getActiveEventConfig(client);
+}
+
+export function assertRegistrationWindowOpen(
+  config: Pick<EventConfig, 'registrationOpenAt' | 'registrationCloseAt'>,
+  now: Date = new Date(),
+): void {
+  if (!config.registrationOpenAt) {
+    throw new ForbiddenError('Team registration is currently closed', 'REGISTRATION_CLOSED');
+  }
+
+  const nowMs = now.getTime();
+  if (nowMs < config.registrationOpenAt.getTime()) {
+    throw new ForbiddenError('Team registration has not opened yet', 'REGISTRATION_CLOSED');
+  }
+
+  if (config.registrationCloseAt && nowMs > config.registrationCloseAt.getTime()) {
+    throw new ForbiddenError('Team registration has closed', 'REGISTRATION_CLOSED');
+  }
+}
+
+export function getEnabledDivisionRule(
+  config: EventConfig,
+  division: Team['division'],
+): DivisionRuleConfig {
+  const rule = config.divisionsConfig?.[division];
+  if (!rule || !rule.enabled) {
+    throw new ForbiddenError(
+      `Registration is currently disabled for division ${division}`,
+      'DIVISION_DISABLED',
+    );
+  }
+  return rule;
+}
+
+function normalizeSquadInput(
+  playersInput: ReadonlyArray<{
+    fullName: string;
+    role: PlayerInput['role'];
+    isCaptain: boolean;
+    isSubstitute: boolean;
+    identifierType: PlayerInput['identifierType'];
+    identifierNumber: string;
+    jerseyNumber?: number | null;
+    tshirtSize?: string | null;
+  }>,
+): NormalizedPlayerRecord[] {
+  return playersInput.map((player, index) => ({
+    index,
+    fullName: player.fullName.trim(),
+    role: player.role,
+    isCaptain: Boolean(player.isCaptain),
+    isSubstitute: Boolean(player.isSubstitute),
+    identifierType: player.identifierType,
+    identifierNumber: player.identifierNumber.trim().toUpperCase(),
+    jerseyNumber: player.jerseyNumber ?? null,
+    tshirtSize: player.tshirtSize ?? null,
+  }));
+}
+
+export function validateSquadStructure(
+  playersInput: ReadonlyArray<{
+    fullName: string;
+    role: PlayerInput['role'];
+    isCaptain: boolean;
+    isSubstitute: boolean;
+    identifierType: PlayerInput['identifierType'];
+    identifierNumber: string;
+    jerseyNumber?: number | null;
+    tshirtSize?: string | null;
+  }>,
+  divisionRule: Pick<DivisionRuleConfig, 'minSquadSize' | 'maxSquadSize'>,
+): NormalizedPlayerRecord[] {
+  const minSize = divisionRule.minSquadSize ?? 6;
+  const maxSize = divisionRule.maxSquadSize ?? 8;
+
+  if (playersInput.length < minSize || playersInput.length > maxSize) {
+    throw new ValidationError(
+      `Squad must contain between ${minSize} and ${maxSize} players`,
+      [
+        {
+          field: 'players',
+          issue: 'INVALID_SQUAD_SIZE',
+          message: `Expected between ${minSize} and ${maxSize} players, received ${playersInput.length}`,
+        },
+      ],
+    );
+  }
+
+  const normalized = normalizeSquadInput(playersInput);
+  const captainCount = normalized.filter((player) => player.isCaptain).length;
+  if (captainCount !== 1) {
+    throw new ValidationError('Squad must designate exactly 1 captain', [
+      {
+        field: 'players',
+        issue: 'INVALID_CAPTAIN_COUNT',
+        message: `Expected exactly 1 captain, received ${captainCount}`,
+      },
+    ]);
+  }
+
+  const subCount = normalized.filter((player) => player.isSubstitute).length;
+  const playingCount = normalized.length - subCount;
+  if (subCount > 2 || playingCount !== 6) {
+    throw new ValidationError(
+      'Squad must have exactly 6 playing members and at most 2 substitutes',
+      [
+        {
+          field: 'players',
+          issue: 'INVALID_SUBSTITUTE_COUNT',
+          message: `Received ${playingCount} playing members and ${subCount} substitutes`,
+        },
+      ],
+    );
+  }
+
+  const seenIds = new Set<string>();
+  const intraDuplicates: ErrorDetail[] = [];
+
+  for (const player of normalized) {
+    if (seenIds.has(player.identifierNumber)) {
+      intraDuplicates.push({
+        field: `players.${player.index}.identifierNumber`,
+        issue: 'DUPLICATE_PLAYER_ID',
+        message: `Duplicate player identifier "${player.identifierNumber}" within squad`,
+      });
+    }
+    seenIds.add(player.identifierNumber);
+  }
+
+  if (intraDuplicates.length > 0) {
+    throw new ValidationError('Squad contains duplicate player identifiers', intraDuplicates);
+  }
+
+  return normalized;
+}
+
+export async function assertNoCrossTeamPlayerConflicts(
+  client: TeamsDbClient,
+  params: {
+    teamId: string;
+    editionYear: number;
+    division: Team['division'];
+    normalizedPlayers: ReadonlyArray<Pick<NormalizedPlayerRecord, 'index' | 'identifierNumber'>>;
+  },
+): Promise<void> {
+  if (params.normalizedPlayers.length === 0) {
+    return;
+  }
+
+  const identifierNumbers = params.normalizedPlayers.map((p) => p.identifierNumber);
+
+  const conflicts = await client
+    .select({
+      identifierNumber: players.identifierNumber,
+      teamId: teams.id,
+    })
+    .from(players)
+    .innerJoin(teams, eq(players.teamId, teams.id))
+    .where(
+      and(
+        eq(teams.editionYear, params.editionYear),
+        eq(teams.division, params.division),
+        inArray(teams.status, ['APPROVED', 'PENDING_VERIFICATION']),
+        ne(teams.id, params.teamId),
+        inArray(players.identifierNumber, identifierNumbers),
+      ),
+    );
+
+  if (conflicts.length === 0) {
+    return;
+  }
+
+  const conflictSet = new Set(conflicts.map((row) => row.identifierNumber.trim().toUpperCase()));
+  const details: ErrorDetail[] = params.normalizedPlayers
+    .filter((player) => conflictSet.has(player.identifierNumber))
+    .map((player) => ({
+      field: `players.${player.index}.identifierNumber`,
+      issue: 'DUPLICATE_PLAYER_ID',
+      message: `Player identifier "${player.identifierNumber}" is already registered with another active team in this division`,
+    }));
+
+  throw new ConflictError(
+    'One or more players are already registered with another active team in this division',
+    details,
+    'DUPLICATE_PLAYER_ID',
+  );
+}
+
+async function assertTeamNameAvailable(
+  client: TeamsDbClient,
+  params: {
+    editionYear: number;
+    division: Team['division'];
+    teamName: string;
+    excludeTeamId?: string;
+  },
+): Promise<void> {
+  const conditions = [
+    eq(teams.editionYear, params.editionYear),
+    eq(teams.division, params.division),
+    eq(sql`lower(${teams.teamName})`, params.teamName.toLowerCase()),
+    ne(teams.status, 'WITHDRAWN'),
+  ];
+
+  if (params.excludeTeamId) {
+    conditions.push(ne(teams.id, params.excludeTeamId));
+  }
+
+  const [existing] = await client
+    .select({ id: teams.id })
+    .from(teams)
+    .where(and(...conditions))
+    .limit(1);
+
+  if (existing) {
+    throw new ConflictError(
+      `Team name "${params.teamName}" is already taken in this division`,
+      [
+        {
+          field: 'teamName',
+          issue: 'DUPLICATE_TEAM_NAME',
+          message: 'A team with this name already exists in this division',
+        },
+      ],
+      'DUPLICATE_TEAM_NAME',
+    );
+  }
+}
+
+export async function loadTeamDetails(
+  teamId: string,
+  client: TeamsDbClient = db,
+): Promise<TeamWithDetails> {
+  const [team] = await client.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+  if (!team) {
+    throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+  }
+
+  const [teamPlayers, teamSlips] = await Promise.all([
+    client
+      .select()
+      .from(players)
+      .where(eq(players.teamId, teamId))
+      .orderBy(desc(players.isCaptain), asc(players.isSubstitute), asc(players.createdAt)),
+    client
+      .select()
+      .from(paymentSlips)
+      .where(eq(paymentSlips.teamId, teamId))
+      .orderBy(desc(paymentSlips.createdAt)),
+  ]);
+
+  return {
+    ...team,
+    players: teamPlayers,
+    paymentSlips: teamSlips.map(toPublicPaymentSlip),
+  };
+}
+
+/**
+ * Lists all teams owned by the authenticated captain along with squad players and payment slips.
+ */
+export async function listMyTeams(userId: string): Promise<TeamWithDetails[]> {
+  const myTeams = await db
+    .select()
+    .from(teams)
+    .where(eq(teams.captainUserId, userId))
+    .orderBy(desc(teams.createdAt));
+
+  if (myTeams.length === 0) {
+    return [];
+  }
+
+  const teamIds = myTeams.map((team) => team.id);
+  const [allPlayers, allSlips] = await Promise.all([
+    db
+      .select()
+      .from(players)
+      .where(inArray(players.teamId, teamIds))
+      .orderBy(desc(players.isCaptain), asc(players.isSubstitute), asc(players.createdAt)),
+    db
+      .select()
+      .from(paymentSlips)
+      .where(inArray(paymentSlips.teamId, teamIds))
+      .orderBy(desc(paymentSlips.createdAt)),
+  ]);
+
+  const playersByTeam = new Map<string, Player[]>();
+  for (const player of allPlayers) {
+    const list = playersByTeam.get(player.teamId) ?? [];
+    list.push(player);
+    playersByTeam.set(player.teamId, list);
+  }
+
+  const slipsByTeam = new Map<string, PublicPaymentSlip[]>();
+  for (const slip of allSlips) {
+    const list = slipsByTeam.get(slip.teamId) ?? [];
+    list.push(toPublicPaymentSlip(slip));
+    slipsByTeam.set(slip.teamId, list);
+  }
+
+  return myTeams.map((team) => ({
+    ...team,
+    players: playersByTeam.get(team.id) ?? [],
+    paymentSlips: slipsByTeam.get(team.id) ?? [],
+  }));
+}
+
+/**
+ * Creates a new DRAFT team after validating active registration window, division status, draft cap, and team name uniqueness.
+ */
+export async function createTeam(
+  userId: string,
+  input: CreateTeamBody,
+): Promise<TeamWithDetails> {
+  const config = await getActiveEventConfig(db);
+  assertRegistrationWindowOpen(config);
+  const divisionRule = getEnabledDivisionRule(config, input.division);
+
+  const [draftCountRow] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(teams)
+    .where(and(eq(teams.captainUserId, userId), eq(teams.status, 'DRAFT')));
+
+  if ((draftCountRow?.count ?? 0) >= MAX_DRAFTS_PER_USER) {
+    throw new ConflictError(
+      `Maximum limit of ${MAX_DRAFTS_PER_USER} draft teams reached`,
+      [
+        {
+          field: 'teams',
+          issue: 'MAX_DRAFTS_REACHED',
+          message: `You cannot have more than ${MAX_DRAFTS_PER_USER} active draft teams`,
+        },
+      ],
+      'MAX_DRAFTS_REACHED',
+    );
+  }
+
+  await assertTeamNameAvailable(db, {
+    editionYear: config.editionYear,
+    division: input.division,
+    teamName: input.teamName,
+  });
+
+  let createdTeam: Team | undefined;
+  try {
+    [createdTeam] = await db
+      .insert(teams)
+      .values({
+        editionYear: config.editionYear,
+        captainUserId: userId,
+        division: input.division,
+        teamName: input.teamName,
+        organizationName: input.organizationName,
+        captainName: input.captainName,
+        captainEmail: input.captainEmail,
+        captainPhone: input.captainPhone,
+        viceCaptainPhone: input.viceCaptainPhone ?? null,
+        status: 'DRAFT',
+        feeAmountLkr: divisionRule.feeAmountLkr,
+      })
+      .returning();
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      throw new ConflictError(
+        `Team name "${input.teamName}" is already taken in this division`,
+        [
+          {
+            field: 'teamName',
+            issue: 'DUPLICATE_TEAM_NAME',
+            message: 'A team with this name already exists in this division',
+          },
+        ],
+        'DUPLICATE_TEAM_NAME',
+      );
+    }
+    throw error;
+  }
+
+  if (!createdTeam) {
+    throw new Error('Failed to create team record');
+  }
+
+  return {
+    ...createdTeam,
+    players: [],
+    paymentSlips: [],
+  };
+}
+
+/**
+ * Retrieves team details, squad players, and payment slips for the owner or committee staff.
+ */
+export async function getTeamById(teamId: string, actor: TeamActor): Promise<TeamWithDetails> {
+  const details = await loadTeamDetails(teamId, db);
+  assertTeamAccess(details, actor, { allowReviewer: true });
+  return details;
+}
+
+/**
+ * Updates team metadata. Owners can edit in DRAFT or CHANGES_REQUESTED; ADMINs can edit any time.
+ */
+export async function updateTeam(
+  teamId: string,
+  userId: string,
+  role: UserRole,
+  input: UpdateTeamBody,
+): Promise<TeamWithDetails> {
+  const [team] = await db.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+  if (!team) {
+    throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+  }
+
+  assertTeamAccess(team, { userId, role });
+
+  if (
+    role !== 'ADMIN' &&
+    team.status !== 'DRAFT' &&
+    team.status !== 'CHANGES_REQUESTED'
+  ) {
+    throw new ForbiddenError(
+      'Team details can only be edited while in DRAFT or CHANGES_REQUESTED status',
+      'TEAM_NOT_EDITABLE',
+    );
+  }
+
+  if (input.teamName !== undefined && input.teamName.toLowerCase() !== team.teamName.toLowerCase()) {
+    await assertTeamNameAvailable(db, {
+      editionYear: team.editionYear,
+      division: team.division,
+      teamName: input.teamName,
+      excludeTeamId: team.id,
+    });
+  }
+
+  const updateValues: Partial<typeof teams.$inferInsert> = {
+    ...(input.teamName !== undefined ? { teamName: input.teamName } : {}),
+    ...(input.organizationName !== undefined ? { organizationName: input.organizationName } : {}),
+    ...(input.captainName !== undefined ? { captainName: input.captainName } : {}),
+    ...(input.captainEmail !== undefined ? { captainEmail: input.captainEmail } : {}),
+    ...(input.captainPhone !== undefined ? { captainPhone: input.captainPhone } : {}),
+    ...(input.viceCaptainPhone !== undefined ? { viceCaptainPhone: input.viceCaptainPhone } : {}),
+  };
+
+  if (Object.keys(updateValues).length > 0) {
+    try {
+      await db
+        .update(teams)
+        .set({
+          ...updateValues,
+          updatedAt: new Date(),
+        })
+        .where(eq(teams.id, teamId));
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ConflictError(
+          `Team name "${input.teamName ?? team.teamName}" is already taken in this division`,
+          [
+            {
+              field: 'teamName',
+              issue: 'DUPLICATE_TEAM_NAME',
+              message: 'A team with this name already exists in this division',
+            },
+          ],
+          'DUPLICATE_TEAM_NAME',
+        );
+      }
+      throw error;
+    }
+  }
+
+  return loadTeamDetails(teamId, db);
+}
+
+/**
+ * Atomically replaces a team's squad after enforcing edit gates, squad composition rules, and cross-team player ID uniqueness.
+ */
+export async function replaceSquad(
+  teamId: string,
+  userId: string,
+  role: UserRole,
+  playersInput: PlayerInput[],
+): Promise<{ teamId: string; players: Player[] }> {
+  return withTransaction(async (tx) => {
+    const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+    if (!team) {
+      throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+    }
+
+    assertTeamAccess(team, { userId, role });
+
+    const config = await getEventConfigForEdition(tx, team.editionYear);
+    const now = new Date();
+
+    if (role !== 'ADMIN') {
+      if (team.status === 'APPROVED') {
+        if (config.squadLockAt && now.getTime() >= config.squadLockAt.getTime()) {
+          throw new ForbiddenError(
+            'Squad editing is locked after the squad lock deadline',
+            'SQUAD_LOCKED',
+          );
+        }
+      } else if (team.status !== 'DRAFT' && team.status !== 'CHANGES_REQUESTED') {
+        throw new ForbiddenError(
+          'Squad cannot be edited in the current team status',
+          'TEAM_NOT_EDITABLE',
+        );
+      }
+    }
+
+    const divisionRule = config.divisionsConfig?.[team.division] ?? {
+      minSquadSize: 6,
+      maxSquadSize: 8,
+    };
+
+    const normalizedPlayers = validateSquadStructure(playersInput, divisionRule);
+
+    await assertNoCrossTeamPlayerConflicts(tx, {
+      teamId: team.id,
+      editionYear: team.editionYear,
+      division: team.division,
+      normalizedPlayers,
+    });
+
+    await tx.delete(players).where(eq(players.teamId, teamId));
+
+    const insertedPlayers = await tx
+      .insert(players)
+      .values(
+        normalizedPlayers.map((player) => ({
+          teamId,
+          fullName: player.fullName,
+          role: player.role,
+          isCaptain: player.isCaptain,
+          isSubstitute: player.isSubstitute,
+          identifierType: player.identifierType,
+          identifierNumber: player.identifierNumber,
+          jerseyNumber: player.jerseyNumber,
+          tshirtSize: player.tshirtSize,
+        })),
+      )
+      .returning();
+
+    await tx
+      .update(teams)
+      .set({ updatedAt: now })
+      .where(eq(teams.id, teamId));
+
+    return {
+      teamId,
+      players: insertedPlayers,
+    };
+  });
+}
+
+/**
+ * Submits a team registration atomically under a division advisory lock, validates squad and payment slip,
+ * transitions status to PENDING_VERIFICATION (or WAITLISTED), logs TEAM_SUBMITTED, and emails the captain.
+ */
+export async function submitTeam(
+  teamId: string,
+  userId: string,
+  ipAddress: string | null,
+  role: UserRole = 'CAPTAIN',
+): Promise<TeamWithDetails> {
+  const { updatedTeam, teamPlayers, teamSlips } = await withTransaction(async (tx) => {
+    const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+
+    if (!team) {
+      throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+    }
+
+    assertTeamAccess(team, { userId, role, ipAddress });
+
+    if (team.status !== 'DRAFT' && team.status !== 'CHANGES_REQUESTED') {
+      throw new ConflictError(
+        'Team can only be submitted from DRAFT or CHANGES_REQUESTED status',
+        [
+          {
+            field: 'status',
+            issue: 'INVALID_TEAM_STATUS',
+            message: `Cannot submit team while status is ${team.status}`,
+          },
+        ],
+        'INVALID_TEAM_STATUS',
+      );
+    }
+
+    const now = new Date();
+    const config = await getEventConfigForEdition(tx, team.editionYear);
+    assertRegistrationWindowOpen(config, now);
+    const divisionRule = getEnabledDivisionRule(config, team.division);
+
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`${team.editionYear}:${team.division}`}))`,
+    );
+
+    const [squadRows, slipRows] = await Promise.all([
+      tx
+        .select()
+        .from(players)
+        .where(eq(players.teamId, teamId))
+        .orderBy(desc(players.isCaptain), asc(players.isSubstitute), asc(players.createdAt)),
+      tx
+        .select()
+        .from(paymentSlips)
+        .where(eq(paymentSlips.teamId, teamId))
+        .orderBy(desc(paymentSlips.createdAt)),
+    ]);
+
+    const normalizedPlayers = validateSquadStructure(squadRows, divisionRule);
+
+    await assertNoCrossTeamPlayerConflicts(tx, {
+      teamId: team.id,
+      editionYear: team.editionYear,
+      division: team.division,
+      normalizedPlayers,
+    });
+
+    const hasValidSlip = slipRows.some((slip) => slip.status !== 'REJECTED');
+    if (!hasValidSlip) {
+      throw new ValidationError(
+        'At least one non-rejected payment slip is required before submitting',
+        [
+          {
+            field: 'paymentSlips',
+            issue: 'PAYMENT_SLIP_REQUIRED',
+            message: 'Upload a payment slip before submitting your team',
+          },
+        ],
+      );
+    }
+
+    const [capacityRow] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(teams)
+      .where(
+        and(
+          eq(teams.editionYear, team.editionYear),
+          eq(teams.division, team.division),
+          inArray(teams.status, ['APPROVED', 'PENDING_VERIFICATION']),
+          ne(teams.id, team.id),
+        ),
+      );
+
+    const occupiedSlots = capacityRow?.count ?? 0;
+    let nextStatus: Team['status'] = 'PENDING_VERIFICATION';
+
+    if (occupiedSlots >= divisionRule.maxTeams) {
+      if (divisionRule.allowWaitlist === true) {
+        nextStatus = 'WAITLISTED';
+      } else {
+        throw new ConflictError(
+          'This division has reached maximum team capacity',
+          [
+            {
+              field: 'division',
+              issue: 'DIVISION_FULL',
+              message: 'Maximum team capacity reached for this division',
+            },
+          ],
+          'DIVISION_FULL',
+        );
+      }
+    }
+
+    const [savedTeam] = await tx
+      .update(teams)
+      .set({
+        status: nextStatus,
+        submittedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(teams.id, teamId))
+      .returning();
+
+    if (!savedTeam) {
+      throw new Error('Failed to update submitted team status');
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: userId,
+        action: 'TEAM_SUBMITTED',
+        entityType: 'team',
+        entityId: team.id,
+        beforeState: { status: team.status },
+        afterState: {
+          status: nextStatus,
+          submittedAt: now.toISOString(),
+          playerCount: squadRows.length,
+        },
+        ipAddress,
+      },
+      tx,
+    );
+
+    return {
+      updatedTeam: savedTeam,
+      teamPlayers: squadRows,
+      teamSlips: slipRows,
+    };
+  });
+
+  try {
+    await sendTeamSubmittedEmail({
+      to: updatedTeam.captainEmail,
+      captainName: updatedTeam.captainName,
+      teamName: updatedTeam.teamName,
+      division: updatedTeam.division,
+    });
+  } catch {
+    // Email delivery failures must not roll back a committed registration submission
+  }
+
+  return {
+    ...updatedTeam,
+    players: teamPlayers,
+    paymentSlips: teamSlips.map(toPublicPaymentSlip),
+  };
+}

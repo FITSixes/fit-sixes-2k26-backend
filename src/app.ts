@@ -12,6 +12,8 @@ import { adminRoutes } from './modules/admin/admin.routes.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
 import { publicRoutes } from './modules/public/public.routes.js';
+import { paymentSlipsRoutes } from './modules/teams/payment-slips.routes.js';
+import { teamsRoutes } from './modules/teams/teams.routes.js';
 import { registerCookiePlugin } from './plugins/cookie.plugin.js';
 import { registerCorsPlugin } from './plugins/cors.plugin.js';
 import { registerErrorHandlerPlugin } from './plugins/error-handler.plugin.js';
@@ -75,6 +77,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(healthRoutes, { prefix: '/api/v1/health' });
   await app.register(authRoutes, { prefix: '/api/v1/auth' });
   await app.register(publicRoutes, { prefix: '/api/v1/public' });
+  await app.register(teamsRoutes, { prefix: '/api/v1/teams' });
+  await app.register(paymentSlipsRoutes, { prefix: '/api/v1/payment-slips' });
   await app.register(adminRoutes, { prefix: '/api/v1/admin' });
 
   return app;
