@@ -9,7 +9,14 @@ export const ALLOWED_RASTER_MIME_TYPES = [
   'image/webp',
 ] as const;
 
+export const ALLOWED_PAYMENT_SLIP_MIME_TYPES = [
+  ...ALLOWED_RASTER_MIME_TYPES,
+  'application/pdf',
+] as const;
+
 export type AllowedRasterMimeType = (typeof ALLOWED_RASTER_MIME_TYPES)[number];
+export type AllowedPaymentSlipMimeType = (typeof ALLOWED_PAYMENT_SLIP_MIME_TYPES)[number];
+export type PaymentSlipExtension = 'jpg' | 'png' | 'webp' | 'pdf';
 export type ProcessedImageContentType = 'image/webp' | 'image/svg+xml';
 
 export interface ProcessImageOptions {
@@ -25,10 +32,64 @@ export interface ProcessedImageResult {
   contentType: ProcessedImageContentType;
 }
 
+export interface ValidatedPaymentSlipResult {
+  buffer: Buffer;
+  mimeType: AllowedPaymentSlipMimeType;
+  sizeBytes: number;
+  extension: PaymentSlipExtension;
+}
+
 const DEFAULT_WEBP_QUALITY = 80;
+const DEFAULT_SLIP_JPEG_QUALITY = 90;
+const DEFAULT_SLIP_WEBP_QUALITY = 90;
+const PDF_MAGIC_PREFIX = Buffer.from('%PDF-', 'ascii');
+
+const RASTER_SLIP_FORMAT_CONFIG: Record<
+  AllowedRasterMimeType,
+  {
+    extension: Exclude<PaymentSlipExtension, 'pdf'>;
+    clean: (pipeline: ReturnType<typeof sharp>) => Promise<Buffer>;
+  }
+> = {
+  'image/jpeg': {
+    extension: 'jpg',
+    clean: (pipeline) => pipeline.jpeg({ quality: DEFAULT_SLIP_JPEG_QUALITY }).toBuffer(),
+  },
+  'image/png': {
+    extension: 'png',
+    clean: (pipeline) => pipeline.png().toBuffer(),
+  },
+  'image/webp': {
+    extension: 'webp',
+    clean: (pipeline) => pipeline.webp({ quality: DEFAULT_SLIP_WEBP_QUALITY }).toBuffer(),
+  },
+};
 
 function isAllowedRasterMime(mime: string): mime is AllowedRasterMimeType {
   return (ALLOWED_RASTER_MIME_TYPES as readonly string[]).includes(mime);
+}
+
+function assertBufferWithinLimit(inputBuffer: Buffer, maxBytes: number, subject: string): void {
+  if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
+    throw new ValidationError(`${subject} buffer cannot be empty`, [
+      { field: 'file', issue: 'EMPTY_FILE', message: `Uploaded ${subject.toLowerCase()} file is empty` },
+    ]);
+  }
+
+  if (inputBuffer.length > maxBytes) {
+    throw new AppError(
+      `${subject} size exceeds maximum allowed limit of ${maxBytes} bytes`,
+      413,
+      'PAYLOAD_TOO_LARGE',
+      [
+        {
+          field: 'file',
+          issue: 'FILE_TOO_LARGE',
+          message: `Maximum allowed size is ${maxBytes} bytes`,
+        },
+      ],
+    );
+  }
 }
 
 function isLikelySvg(text: string): boolean {
@@ -87,26 +148,7 @@ export async function processImage(
   const quality = options.quality ?? DEFAULT_WEBP_QUALITY;
   const allowSvg = options.allowSvg ?? false;
 
-  if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
-    throw new ValidationError('Image buffer cannot be empty', [
-      { field: 'file', issue: 'EMPTY_FILE', message: 'Uploaded image file is empty' },
-    ]);
-  }
-
-  if (inputBuffer.length > maxBytes) {
-    throw new AppError(
-      `Image size exceeds maximum allowed limit of ${maxBytes} bytes`,
-      413,
-      'PAYLOAD_TOO_LARGE',
-      [
-        {
-          field: 'file',
-          issue: 'FILE_TOO_LARGE',
-          message: `Maximum allowed size is ${maxBytes} bytes`,
-        },
-      ],
-    );
-  }
+  assertBufferWithinLimit(inputBuffer, maxBytes, 'Image');
 
   const detected = await fileTypeFromBuffer(inputBuffer);
 
@@ -168,6 +210,70 @@ export async function processImage(
         field: 'file',
         issue: 'UNSUPPORTED_MEDIA_TYPE',
         message: `Detected file type "${detectedMime}" is not permitted`,
+      },
+    ],
+  );
+}
+
+/**
+ * Validates a payment slip payload via magic bytes (JPEG, PNG, WebP, or PDF), enforces size limits,
+ * strips EXIF/orientation metadata from raster images while preserving their format, and leaves valid PDFs untouched.
+ */
+export async function validateAndCleanPaymentSlip(
+  inputBuffer: Buffer,
+  maxBytes: number = UPLOAD_LIMITS.SLIP_MAX_BYTES,
+): Promise<ValidatedPaymentSlipResult> {
+  assertBufferWithinLimit(inputBuffer, maxBytes, 'Payment slip');
+
+  const detected = await fileTypeFromBuffer(inputBuffer);
+
+  if (detected && isAllowedRasterMime(detected.mime)) {
+    const formatConfig = RASTER_SLIP_FORMAT_CONFIG[detected.mime];
+    let cleanedBuffer: Buffer;
+
+    try {
+      // .rotate() auto-orients using EXIF Orientation; sharp strips EXIF/metadata unless keepMetadata() is called.
+      cleanedBuffer = await formatConfig.clean(sharp(inputBuffer).rotate());
+    } catch {
+      throw new ValidationError('Failed to decode or process payment slip image', [
+        {
+          field: 'file',
+          issue: 'CORRUPT_IMAGE',
+          message: 'The uploaded payment slip image could not be decoded',
+        },
+      ]);
+    }
+
+    assertBufferWithinLimit(cleanedBuffer, maxBytes, 'Payment slip');
+
+    return {
+      buffer: cleanedBuffer,
+      mimeType: detected.mime,
+      sizeBytes: cleanedBuffer.length,
+      extension: formatConfig.extension,
+    };
+  }
+
+  if (
+    detected?.mime === 'application/pdf' &&
+    inputBuffer.subarray(0, PDF_MAGIC_PREFIX.length).equals(PDF_MAGIC_PREFIX)
+  ) {
+    return {
+      buffer: inputBuffer,
+      mimeType: 'application/pdf',
+      sizeBytes: inputBuffer.length,
+      extension: 'pdf',
+    };
+  }
+
+  const detectedMime = detected?.mime ?? 'unknown';
+  throw new ValidationError(
+    `Unsupported payment slip type (${detectedMime}). Allowed types: JPEG, PNG, WebP, PDF`,
+    [
+      {
+        field: 'file',
+        issue: 'UNSUPPORTED_MEDIA_TYPE',
+        message: `Detected file type "${detectedMime}" is not permitted for payment slips`,
       },
     ],
   );
