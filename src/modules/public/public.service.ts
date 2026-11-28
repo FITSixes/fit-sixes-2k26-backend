@@ -1,0 +1,535 @@
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
+import { db } from '../../db/index.js';
+import {
+  announcements,
+  eventConfigs,
+  mediaAssets,
+  partners,
+  siteStats,
+  winners,
+  type Announcement,
+  type DivisionsConfig,
+  type EventConfig,
+  type MediaAsset,
+  type Partner,
+  type SiteStat,
+  type Winner,
+} from '../../db/schema/index.js';
+import { NotFoundError } from '../../lib/errors.js';
+import { paginatedQuery, parsePagination, parseSortOrder } from '../../lib/pagination.js';
+import type { PaginationMeta } from '../../lib/response.js';
+import type {
+  PublicAnnouncementsQuery,
+  PublicMediaQuery,
+  PublicPartnersQuery,
+  PublicWinnersQuery,
+} from './public.schemas.js';
+
+export interface PublicEventConfig {
+  id: string;
+  editionYear: number;
+  eventName: string;
+  eventStartAt: string | null;
+  timezone: string;
+  heroBadgeText: string;
+  isPreviewMode: boolean;
+  previewNoticeText: string;
+  registrationOpenAt: string | null;
+  registrationCloseAt: string | null;
+  squadLockAt: string | null;
+  registrationOpen: boolean;
+  partnerSectionLabel: string;
+  partnerDisplayYear: number;
+  venueName: string | null;
+  venueMapUrl: string | null;
+  contactEmail: string | null;
+  contactPhone: string | null;
+  divisionsConfig: DivisionsConfig;
+  updatedAt: string;
+}
+
+export interface PublicHowToRegister {
+  editionYear: number;
+  eventName: string;
+  howToRegisterMd: string;
+  registrationOpen: boolean;
+  registrationOpenAt: string | null;
+  registrationCloseAt: string | null;
+  squadLockAt: string | null;
+  divisionsConfig: DivisionsConfig;
+  contactEmail: string | null;
+  contactPhone: string | null;
+  venueName: string | null;
+  venueMapUrl: string | null;
+}
+
+export interface PublicSiteStat {
+  id: string;
+  key: string;
+  label: string;
+  value: number;
+  suffix: string;
+  backgroundImageUrl: string;
+  mode: 'MANUAL' | 'AUTO_COMPUTED';
+  sortOrder: number;
+}
+
+export interface PublicMediaPhoto {
+  id: string;
+  src: string;
+  alt: string;
+  caption: string | null;
+  width: number | null;
+  height: number | null;
+  editionYear: number;
+}
+
+export type PublicGalleryColumns = [
+  PublicMediaPhoto[],
+  PublicMediaPhoto[],
+  PublicMediaPhoto[],
+];
+
+export interface PublicMediaResponse {
+  gallery: PublicGalleryColumns;
+  ringPhotos: PublicMediaPhoto[];
+}
+
+export interface PublicWinner {
+  id: string;
+  editionYear: number;
+  division: string;
+  title: string;
+  teamName: string;
+  runnerUpTeamName: string | null;
+  imageUrl: string;
+  sortOrder: number;
+}
+
+export interface PublicPartner {
+  id: string;
+  editionYear: number;
+  name: string;
+  tier: string;
+  logoUrl: string;
+  websiteUrl: string | null;
+  darkBackground: boolean;
+  sortOrder: number;
+}
+
+export interface PublicAnnouncement {
+  id: string;
+  title: string;
+  body: string;
+  severity: 'INFO' | 'WARNING' | 'URGENT';
+  targetAudience: 'ALL' | 'CAPTAINS' | 'PUBLIC';
+  isPinned: boolean;
+  publishedAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface PublicLandingPayload {
+  eventConfig: PublicEventConfig;
+  stats: PublicSiteStat[];
+  gallery: PublicGalleryColumns;
+  ringPhotos: PublicMediaPhoto[];
+  winners: PublicWinner[];
+  partners: PublicPartner[];
+  announcements: PublicAnnouncement[];
+}
+
+const WINNER_SORT_FIELDS = ['sortOrder', 'editionYear', 'createdAt'] as const;
+
+const WINNER_SORT_COLUMNS = {
+  sortOrder: winners.sortOrder,
+  editionYear: winners.editionYear,
+  createdAt: winners.createdAt,
+} as const;
+
+/**
+ * Computes whether online team registration is currently open based on configured timestamps.
+ */
+export function isRegistrationOpen(
+  config: Pick<EventConfig, 'registrationOpenAt' | 'registrationCloseAt'>,
+  now: Date = new Date(),
+): boolean {
+  if (!config.registrationOpenAt) {
+    return false;
+  }
+
+  const nowMs = now.getTime();
+  if (nowMs < config.registrationOpenAt.getTime()) {
+    return false;
+  }
+
+  if (config.registrationCloseAt && nowMs > config.registrationCloseAt.getTime()) {
+    return false;
+  }
+
+  return true;
+}
+
+function toIsoOrNull(date: Date | null | undefined): string | null {
+  return date ? date.toISOString() : null;
+}
+
+function mapToPublicEventConfig(config: EventConfig, now: Date = new Date()): PublicEventConfig {
+  return {
+    id: config.id,
+    editionYear: config.editionYear,
+    eventName: config.eventName,
+    eventStartAt: toIsoOrNull(config.eventStartAt),
+    timezone: config.timezone,
+    heroBadgeText: config.heroBadgeText,
+    isPreviewMode: config.isPreviewMode,
+    previewNoticeText: config.previewNoticeText,
+    registrationOpenAt: toIsoOrNull(config.registrationOpenAt),
+    registrationCloseAt: toIsoOrNull(config.registrationCloseAt),
+    squadLockAt: toIsoOrNull(config.squadLockAt),
+    registrationOpen: isRegistrationOpen(config, now),
+    partnerSectionLabel: config.partnerSectionLabel,
+    partnerDisplayYear: config.partnerDisplayYear,
+    venueName: config.venueName,
+    venueMapUrl: config.venueMapUrl,
+    contactEmail: config.contactEmail,
+    contactPhone: config.contactPhone,
+    divisionsConfig: config.divisionsConfig,
+    updatedAt: config.updatedAt.toISOString(),
+  };
+}
+
+function resolveStatValue(stat: SiteStat): number {
+  // Phase 1 has no teams/players/matches tables yet, so AUTO_COMPUTED falls back to manualValue.
+  return stat.manualValue;
+}
+
+function mapToPublicStat(stat: SiteStat): PublicSiteStat {
+  return {
+    id: stat.id,
+    key: stat.key,
+    label: stat.label,
+    value: resolveStatValue(stat),
+    suffix: stat.suffix,
+    backgroundImageUrl: stat.backgroundImageUrl,
+    mode: stat.mode,
+    sortOrder: stat.sortOrder,
+  };
+}
+
+function mapToPublicMediaPhoto(item: MediaAsset): PublicMediaPhoto {
+  return {
+    id: item.id,
+    src: item.imageUrl,
+    alt: item.altText,
+    caption: item.caption,
+    width: item.width,
+    height: item.height,
+    editionYear: item.editionYear,
+  };
+}
+
+function buildMediaCollections(items: MediaAsset[]): PublicMediaResponse {
+  const gallery: PublicGalleryColumns = [[], [], []];
+
+  for (const item of items) {
+    const columnIndex = item.galleryColumn - 1;
+    const column = gallery[columnIndex];
+    if (column) {
+      column.push(mapToPublicMediaPhoto(item));
+    }
+  }
+
+  const ringPhotos = items
+    .filter((item) => item.showInRing)
+    .sort(
+      (a, b) =>
+        (a.ringOrder ?? Number.MAX_SAFE_INTEGER) - (b.ringOrder ?? Number.MAX_SAFE_INTEGER),
+    )
+    .map(mapToPublicMediaPhoto);
+
+  return { gallery, ringPhotos };
+}
+
+function mapToPublicWinner(winner: Winner): PublicWinner {
+  return {
+    id: winner.id,
+    editionYear: winner.editionYear,
+    division: winner.division,
+    title: winner.title,
+    teamName: winner.teamName,
+    runnerUpTeamName: winner.runnerUpTeamName,
+    imageUrl: winner.imageUrl,
+    sortOrder: winner.sortOrder,
+  };
+}
+
+function mapToPublicPartner(partner: Partner): PublicPartner {
+  return {
+    id: partner.id,
+    editionYear: partner.editionYear,
+    name: partner.name,
+    tier: partner.tier,
+    logoUrl: partner.logoUrl,
+    websiteUrl: partner.websiteUrl,
+    darkBackground: partner.darkBackground,
+    sortOrder: partner.sortOrder,
+  };
+}
+
+function mapToPublicAnnouncement(announcement: Announcement): PublicAnnouncement {
+  return {
+    id: announcement.id,
+    title: announcement.title,
+    body: announcement.body,
+    severity: announcement.severity,
+    targetAudience: announcement.targetAudience,
+    isPinned: announcement.isPinned,
+    publishedAt: toIsoOrNull(announcement.publishedAt),
+    expiresAt: toIsoOrNull(announcement.expiresAt),
+    createdAt: announcement.createdAt.toISOString(),
+  };
+}
+
+function buildPublicAnnouncementWhere(now: Date): SQL | undefined {
+  // Public callers receive both PUBLIC and ALL announcements, never CAPTAINS-only notices.
+  const audiences: Array<'PUBLIC' | 'ALL'> = ['PUBLIC', 'ALL'];
+
+  return and(
+    isNotNull(announcements.publishedAt),
+    lte(announcements.publishedAt, now),
+    or(isNull(announcements.expiresAt), gt(announcements.expiresAt, now)),
+    inArray(announcements.targetAudience, audiences),
+  );
+}
+
+async function getActiveEventConfigRow(): Promise<EventConfig> {
+  const rows = await db
+    .select()
+    .from(eventConfigs)
+    .where(eq(eventConfigs.isActive, true))
+    .limit(1);
+
+  const config = rows[0];
+  if (!config) {
+    throw new NotFoundError('Active event configuration not found');
+  }
+
+  return config;
+}
+
+/**
+ * Fetches all data required for the public landing page in 6 parallel database queries.
+ */
+export async function getLandingData(): Promise<PublicLandingPayload> {
+  const now = new Date();
+
+  const [configRows, statRows, mediaRows, winnerRows, partnerRows, announcementRows] =
+    await Promise.all([
+      db.select().from(eventConfigs).where(eq(eventConfigs.isActive, true)).limit(1),
+      db
+        .select()
+        .from(siteStats)
+        .where(eq(siteStats.isPublished, true))
+        .orderBy(asc(siteStats.sortOrder)),
+      db
+        .select()
+        .from(mediaAssets)
+        .where(eq(mediaAssets.isPublished, true))
+        .orderBy(
+          asc(mediaAssets.galleryColumn),
+          asc(mediaAssets.galleryOrder),
+          asc(mediaAssets.createdAt),
+        ),
+      db
+        .select()
+        .from(winners)
+        .where(eq(winners.isPublished, true))
+        .orderBy(asc(winners.sortOrder), desc(winners.editionYear)),
+      db
+        .select()
+        .from(partners)
+        .where(eq(partners.isPublished, true))
+        .orderBy(asc(partners.sortOrder), asc(partners.name)),
+      db
+        .select()
+        .from(announcements)
+        .where(buildPublicAnnouncementWhere(now))
+        .orderBy(
+          desc(announcements.isPinned),
+          desc(announcements.publishedAt),
+          desc(announcements.createdAt),
+        ),
+    ]);
+
+  const activeConfig = configRows[0];
+  if (!activeConfig) {
+    throw new NotFoundError('Active event configuration not found');
+  }
+
+  const { gallery, ringPhotos } = buildMediaCollections(mediaRows);
+  const activePartners = partnerRows.filter(
+    (partner) => partner.editionYear === activeConfig.partnerDisplayYear,
+  );
+
+  return {
+    eventConfig: mapToPublicEventConfig(activeConfig, now),
+    stats: statRows.map(mapToPublicStat),
+    gallery,
+    ringPhotos,
+    winners: winnerRows.map(mapToPublicWinner),
+    partners: activePartners.map(mapToPublicPartner),
+    announcements: announcementRows.map(mapToPublicAnnouncement),
+  };
+}
+
+/**
+ * Returns the active edition configuration along with computed registration status.
+ */
+export async function getEventConfig(): Promise<PublicEventConfig> {
+  const activeConfig = await getActiveEventConfigRow();
+  return mapToPublicEventConfig(activeConfig);
+}
+
+/**
+ * Returns registration instructions, division rules/fees, and organizer contact details.
+ */
+export async function getHowToRegister(): Promise<PublicHowToRegister> {
+  const activeConfig = await getActiveEventConfigRow();
+  const now = new Date();
+
+  return {
+    editionYear: activeConfig.editionYear,
+    eventName: activeConfig.eventName,
+    howToRegisterMd: activeConfig.howToRegisterMd,
+    registrationOpen: isRegistrationOpen(activeConfig, now),
+    registrationOpenAt: toIsoOrNull(activeConfig.registrationOpenAt),
+    registrationCloseAt: toIsoOrNull(activeConfig.registrationCloseAt),
+    squadLockAt: toIsoOrNull(activeConfig.squadLockAt),
+    divisionsConfig: activeConfig.divisionsConfig,
+    contactEmail: activeConfig.contactEmail,
+    contactPhone: activeConfig.contactPhone,
+    venueName: activeConfig.venueName,
+    venueMapUrl: activeConfig.venueMapUrl,
+  };
+}
+
+/**
+ * Returns paginated published historical winners filtered by optional edition year and division.
+ */
+export async function getWinners(
+  query: PublicWinnersQuery,
+): Promise<{ items: PublicWinner[]; pagination: PaginationMeta }> {
+  const conditions: SQL[] = [eq(winners.isPublished, true)];
+
+  if (query.year !== undefined) {
+    conditions.push(eq(winners.editionYear, query.year));
+  }
+  if (query.division !== undefined) {
+    conditions.push(eq(winners.division, query.division));
+  }
+
+  const whereClause = and(...conditions);
+  const { page, limit } = parsePagination({ page: query.page, limit: query.limit });
+  const { field, direction } = parseSortOrder(query.sort, WINNER_SORT_FIELDS, 'sortOrder', 'asc');
+  const sortColumn = WINNER_SORT_COLUMNS[field];
+  const primaryOrder = direction === 'asc' ? asc(sortColumn) : desc(sortColumn);
+
+  const result = await paginatedQuery({
+    page,
+    limit,
+    fetchItems: ({ limit: pageLimit, offset }) =>
+      db
+        .select()
+        .from(winners)
+        .where(whereClause)
+        .orderBy(primaryOrder, desc(winners.editionYear))
+        .limit(pageLimit)
+        .offset(offset),
+    fetchCount: async () => {
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(winners)
+        .where(whereClause);
+      return row?.count ?? 0;
+    },
+  });
+
+  return {
+    items: result.items.map(mapToPublicWinner),
+    pagination: result.pagination,
+  };
+}
+
+/**
+ * Returns published partners for the requested edition year or the active config's partnerDisplayYear.
+ */
+export async function getPartners(query: PublicPartnersQuery): Promise<PublicPartner[]> {
+  const targetYear = query.year ?? (await getActiveEventConfigRow()).partnerDisplayYear;
+
+  const rows = await db
+    .select()
+    .from(partners)
+    .where(and(eq(partners.isPublished, true), eq(partners.editionYear, targetYear)))
+    .orderBy(asc(partners.sortOrder), asc(partners.name));
+
+  return rows.map(mapToPublicPartner);
+}
+
+/**
+ * Returns published gallery columns and ordered PhotoRing items, optionally restricted to ringOnly or year.
+ */
+export async function getMedia(query: PublicMediaQuery): Promise<PublicMediaResponse> {
+  const conditions: SQL[] = [eq(mediaAssets.isPublished, true)];
+
+  if (query.year !== undefined) {
+    conditions.push(eq(mediaAssets.editionYear, query.year));
+  }
+
+  if (query.ringOnly) {
+    conditions.push(eq(mediaAssets.showInRing, true));
+    const ringRows = await db
+      .select()
+      .from(mediaAssets)
+      .where(and(...conditions))
+      .orderBy(asc(mediaAssets.ringOrder), asc(mediaAssets.createdAt));
+
+    return {
+      gallery: [[], [], []],
+      ringPhotos: ringRows.map(mapToPublicMediaPhoto),
+    };
+  }
+
+  const rows = await db
+    .select()
+    .from(mediaAssets)
+    .where(and(...conditions))
+    .orderBy(
+      asc(mediaAssets.galleryColumn),
+      asc(mediaAssets.galleryOrder),
+      asc(mediaAssets.createdAt),
+    );
+
+  return buildMediaCollections(rows);
+}
+
+/**
+ * Returns currently published, non-expired public announcements ordered by pinned state and recency.
+ */
+export async function getAnnouncements(
+  _query: PublicAnnouncementsQuery,
+): Promise<PublicAnnouncement[]> {
+  const now = new Date();
+
+  const rows = await db
+    .select()
+    .from(announcements)
+    .where(buildPublicAnnouncementWhere(now))
+    .orderBy(
+      desc(announcements.isPinned),
+      desc(announcements.publishedAt),
+      desc(announcements.createdAt),
+    );
+
+  return rows.map(mapToPublicAnnouncement);
+}
