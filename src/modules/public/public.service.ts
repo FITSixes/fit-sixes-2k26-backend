@@ -5,7 +5,9 @@ import {
   eventConfigs,
   mediaAssets,
   partners,
+  players,
   siteStats,
+  teams,
   winners,
   type Announcement,
   type DivisionsConfig,
@@ -199,17 +201,46 @@ function mapToPublicEventConfig(config: EventConfig, now: Date = new Date()): Pu
   };
 }
 
-function resolveStatValue(stat: SiteStat): number {
-  // Phase 1 has no teams/players/matches tables yet, so AUTO_COMPUTED falls back to manualValue.
+/**
+ * Resolves a site stat value, computing live participant or organization counts when configured.
+ */
+export async function resolveStatValue(
+  stat: SiteStat,
+  activeEditionYear: number,
+): Promise<number> {
+  if (stat.mode !== 'AUTO_COMPUTED') {
+    return stat.manualValue;
+  }
+
+  if (stat.computedSource === 'PARTICIPANTS') {
+    const [row] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(players)
+      .innerJoin(teams, eq(players.teamId, teams.id))
+      .where(and(eq(teams.status, 'APPROVED'), eq(teams.editionYear, activeEditionYear)));
+
+    return row?.count ?? 0;
+  }
+
+  if (stat.computedSource === 'ORGANIZATIONS') {
+    const [row] = await db
+      .select({ count: sql<number>`count(distinct ${teams.organizationName})::int` })
+      .from(teams)
+      .where(and(eq(teams.status, 'APPROVED'), eq(teams.editionYear, activeEditionYear)));
+
+    return row?.count ?? 0;
+  }
+
+  // MATCHES (Phase 3) and unset computedSource fall back to manualValue.
   return stat.manualValue;
 }
 
-function mapToPublicStat(stat: SiteStat): PublicSiteStat {
+async function mapToPublicStat(stat: SiteStat, activeEditionYear: number): Promise<PublicSiteStat> {
   return {
     id: stat.id,
     key: stat.key,
     label: stat.label,
-    value: resolveStatValue(stat),
+    value: await resolveStatValue(stat, activeEditionYear),
     suffix: stat.suffix,
     backgroundImageUrl: stat.backgroundImageUrl,
     mode: stat.mode,
@@ -367,6 +398,9 @@ export async function getLandingData(): Promise<PublicLandingPayload> {
     throw new NotFoundError('Active event configuration not found');
   }
 
+  const resolvedStats = await Promise.all(
+    statRows.map((stat) => mapToPublicStat(stat, activeConfig.editionYear)),
+  );
   const { gallery, ringPhotos } = buildMediaCollections(mediaRows);
   const activePartners = partnerRows.filter(
     (partner) => partner.editionYear === activeConfig.partnerDisplayYear,
@@ -374,7 +408,7 @@ export async function getLandingData(): Promise<PublicLandingPayload> {
 
   return {
     eventConfig: mapToPublicEventConfig(activeConfig, now),
-    stats: statRows.map(mapToPublicStat),
+    stats: resolvedStats,
     gallery,
     ringPhotos,
     winners: winnerRows.map(mapToPublicWinner),
