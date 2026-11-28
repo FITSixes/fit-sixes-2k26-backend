@@ -1,10 +1,12 @@
-import { eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql, type SQL } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { UPLOAD_LIMITS } from '../../config/constants.js';
 import { env } from '../../config/env.js';
 import { db } from '../../db/index.js';
 import { mediaAssets, type MediaAsset } from '../../db/schema/index.js';
-import { NotFoundError, ValidationError } from '../../lib/errors.js';
+import { NotFoundError } from '../../lib/errors.js';
+import { paginatedQuery, parsePagination, parseSortOrder } from '../../lib/pagination.js';
+import type { PaginationMeta } from '../../lib/response.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import { processImage } from '../../services/image.service.js';
 import {
@@ -19,12 +21,17 @@ import {
   type StagingUploadUrlResult,
 } from '../../services/storage.service.js';
 import type {
+  AdminMediaQuery,
   CreateMediaBody,
   CreateMediaMetadataBody,
   PresignMediaBody,
   UpdateMediaBody,
 } from './admin.schemas.js';
-import { toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
+import {
+  normalizeStagingKey,
+  toAuditSnapshot,
+  type AdminActorContext,
+} from './admin.utils.js';
 
 const CMS_IMAGE_CONTENT_TYPES = [
   'image/jpeg',
@@ -33,18 +40,73 @@ const CMS_IMAGE_CONTENT_TYPES = [
   'image/svg+xml',
 ] as const;
 
-function normalizeStagingKey(rawKey: string): string {
-  const trimmed = rawKey.trim().replace(/^\/+|\/+$/g, '');
-  if (!trimmed || trimmed.includes('..') || !trimmed.startsWith('staging/')) {
-    throw new ValidationError('Invalid staging object key', [
-      {
-        field: 'stagingKey',
-        issue: 'INVALID_STAGING_KEY',
-        message: 'stagingKey must reference an object inside the staging/ prefix',
-      },
-    ]);
+const MEDIA_SORT_FIELDS = [
+  'galleryOrder',
+  'galleryColumn',
+  'ringOrder',
+  'editionYear',
+  'createdAt',
+] as const;
+
+const MEDIA_SORT_COLUMNS = {
+  galleryOrder: mediaAssets.galleryOrder,
+  galleryColumn: mediaAssets.galleryColumn,
+  ringOrder: mediaAssets.ringOrder,
+  editionYear: mediaAssets.editionYear,
+  createdAt: mediaAssets.createdAt,
+} as const;
+
+/**
+ * Returns a paginated list of media assets (including unpublished) for admin management.
+ */
+export async function listAdminMedia(
+  query: AdminMediaQuery,
+): Promise<{ items: MediaAsset[]; pagination: PaginationMeta }> {
+  const conditions: SQL[] = [];
+
+  if (query.year !== undefined) {
+    conditions.push(eq(mediaAssets.editionYear, query.year));
   }
-  return trimmed;
+  if (query.galleryColumn !== undefined) {
+    conditions.push(eq(mediaAssets.galleryColumn, query.galleryColumn));
+  }
+  if (query.showInRing !== undefined) {
+    conditions.push(eq(mediaAssets.showInRing, query.showInRing));
+  }
+  if (query.isPublished !== undefined) {
+    conditions.push(eq(mediaAssets.isPublished, query.isPublished));
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+  const { page, limit } = parsePagination({ page: query.page, limit: query.limit });
+  const { field, direction } = parseSortOrder(
+    query.sort,
+    MEDIA_SORT_FIELDS,
+    'galleryOrder',
+    'asc',
+  );
+  const sortColumn = MEDIA_SORT_COLUMNS[field];
+  const primaryOrder = direction === 'asc' ? asc(sortColumn) : desc(sortColumn);
+
+  return paginatedQuery({
+    page,
+    limit,
+    fetchItems: ({ limit: pageLimit, offset }) =>
+      db
+        .select()
+        .from(mediaAssets)
+        .where(whereClause)
+        .orderBy(primaryOrder, asc(mediaAssets.galleryColumn), asc(mediaAssets.createdAt))
+        .limit(pageLimit)
+        .offset(offset),
+    fetchCount: async () => {
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(mediaAssets)
+        .where(whereClause);
+      return row?.count ?? 0;
+    },
+  });
 }
 
 async function persistProcessedMedia(

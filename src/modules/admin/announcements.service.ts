@@ -1,14 +1,85 @@
-import { eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { announcements, type Announcement } from '../../db/schema/index.js';
 import { NotFoundError } from '../../lib/errors.js';
+import { paginatedQuery, parsePagination, parseSortOrder } from '../../lib/pagination.js';
+import type { PaginationMeta } from '../../lib/response.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import {
   triggerRevalidation,
   type RevalidationLogger,
 } from '../../services/revalidation.service.js';
-import type { CreateAnnouncementBody, UpdateAnnouncementBody } from './admin.schemas.js';
+import type {
+  AdminAnnouncementsQuery,
+  CreateAnnouncementBody,
+  UpdateAnnouncementBody,
+} from './admin.schemas.js';
 import { parseOptionalDate, toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
+
+const ANNOUNCEMENT_SORT_FIELDS = [
+  'createdAt',
+  'publishedAt',
+  'expiresAt',
+  'isPinned',
+  'severity',
+  'title',
+] as const;
+
+const ANNOUNCEMENT_SORT_COLUMNS = {
+  createdAt: announcements.createdAt,
+  publishedAt: announcements.publishedAt,
+  expiresAt: announcements.expiresAt,
+  isPinned: announcements.isPinned,
+  severity: announcements.severity,
+  title: announcements.title,
+} as const;
+
+/**
+ * Returns a paginated list of announcements (including unpublished and expired) for reviewers/admins.
+ */
+export async function listAdminAnnouncements(
+  query: AdminAnnouncementsQuery,
+): Promise<{ items: Announcement[]; pagination: PaginationMeta }> {
+  const conditions: SQL[] = [];
+
+  if (query.targetAudience !== undefined) {
+    conditions.push(eq(announcements.targetAudience, query.targetAudience));
+  }
+  if (query.severity !== undefined) {
+    conditions.push(eq(announcements.severity, query.severity));
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+  const { page, limit } = parsePagination({ page: query.page, limit: query.limit });
+  const { field, direction } = parseSortOrder(
+    query.sort,
+    ANNOUNCEMENT_SORT_FIELDS,
+    'createdAt',
+    'desc',
+  );
+  const sortColumn = ANNOUNCEMENT_SORT_COLUMNS[field];
+  const primaryOrder = direction === 'asc' ? asc(sortColumn) : desc(sortColumn);
+
+  return paginatedQuery({
+    page,
+    limit,
+    fetchItems: ({ limit: pageLimit, offset }) =>
+      db
+        .select()
+        .from(announcements)
+        .where(whereClause)
+        .orderBy(primaryOrder, desc(announcements.createdAt))
+        .limit(pageLimit)
+        .offset(offset),
+    fetchCount: async () => {
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(announcements)
+        .where(whereClause);
+      return row?.count ?? 0;
+    },
+  });
+}
 
 export async function createAnnouncement(
   input: CreateAnnouncementBody,

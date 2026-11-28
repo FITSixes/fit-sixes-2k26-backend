@@ -141,7 +141,7 @@ function stripOuterParens(expr: string): string {
   return trimmed;
 }
 
-function splitTopLevelAnd(sqlText: string): string[] {
+function splitTopLevel(sqlText: string, keyword: ' and ' | ' or '): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
@@ -151,14 +151,14 @@ function splitTopLevelAnd(sqlText: string): string[] {
     const ch = sqlText[i];
     if (ch === '(') depth++;
     else if (ch === ')') depth--;
-    else if (depth === 0 && lower.startsWith(' and ', i)) {
+    else if (depth === 0 && lower.startsWith(keyword, i)) {
       parts.push(sqlText.slice(start, i));
-      i += 4;
+      i += keyword.length - 1;
       start = i + 1;
     }
   }
   parts.push(sqlText.slice(start));
-  return parts.map(stripOuterParens).filter(Boolean);
+  return parts.map((p) => p.trim()).filter(Boolean);
 }
 
 function resolveColKey(lhs: string): string {
@@ -167,33 +167,59 @@ function resolveColKey(lhs: string): string {
   return SNAKE_TO_CAMEL[rawCol] ?? rawCol;
 }
 
-function matchesWhere(row: Record<string, unknown>, whereSql?: SQL): boolean {
-  if (!whereSql) return true;
-  const { sql: querySql, params } = dialect.sqlToQuery(whereSql);
-  const clauses = splitTopLevelAnd(stripOuterParens(querySql));
+function evalExpression(
+  row: Record<string, unknown>,
+  rawExpr: string,
+  params: unknown[],
+): boolean {
+  const expr = stripOuterParens(rawExpr);
+  if (!expr) return true;
 
-  for (const clause of clauses) {
-    const isNullMatch = clause.match(/^(.+?)\s+is\s+null$/i);
-    if (isNullMatch?.[1]) {
-      const key = resolveColKey(isNullMatch[1]);
-      if (row[key] !== null && row[key] !== undefined) {
-        return false;
-      }
-      continue;
-    }
+  const orParts = splitTopLevel(expr, ' or ');
+  if (orParts.length > 1) {
+    return orParts.some((part) => evalExpression(row, part, params));
+  }
 
-    const eqMatch = clause.match(/^(.+?)\s*=\s*\$(\d+)$/);
-    if (eqMatch?.[1] && eqMatch[2]) {
-      const key = resolveColKey(eqMatch[1]);
-      const expected = params[Number(eqMatch[2]) - 1];
-      if (row[key] !== expected) {
-        return false;
-      }
-      continue;
-    }
+  const andParts = splitTopLevel(expr, ' and ');
+  if (andParts.length > 1) {
+    return andParts.every((part) => evalExpression(row, part, params));
+  }
+
+  const isNullMatch = expr.match(/^(.+?)\s+is\s+null$/i);
+  if (isNullMatch?.[1]) {
+    const key = resolveColKey(isNullMatch[1]);
+    return row[key] === null || row[key] === undefined;
+  }
+
+  const isNotNullMatch = expr.match(/^(.+?)\s+is\s+not\s+null$/i);
+  if (isNotNullMatch?.[1]) {
+    const key = resolveColKey(isNotNullMatch[1]);
+    return row[key] !== null && row[key] !== undefined;
+  }
+
+  const ilikeMatch = expr.match(/^(.+?)\s+ilike\s+\$(\d+)$/i);
+  if (ilikeMatch?.[1] && ilikeMatch[2]) {
+    const key = resolveColKey(ilikeMatch[1]);
+    const rawPattern = String(params[Number(ilikeMatch[2]) - 1] ?? '');
+    const needle = rawPattern.replace(/^%|%$/g, '').toLowerCase();
+    const val = row[key];
+    return typeof val === 'string' && val.toLowerCase().includes(needle);
+  }
+
+  const eqMatch = expr.match(/^(.+?)\s*=\s*\$(\d+)$/);
+  if (eqMatch?.[1] && eqMatch[2]) {
+    const key = resolveColKey(eqMatch[1]);
+    const expected = params[Number(eqMatch[2]) - 1];
+    return row[key] === expected;
   }
 
   return true;
+}
+
+function matchesWhere(row: Record<string, unknown>, whereSql?: SQL): boolean {
+  if (!whereSql) return true;
+  const { sql: querySql, params } = dialect.sqlToQuery(whereSql);
+  return evalExpression(row, querySql, params);
 }
 
 const sampleDivisionsConfig: DivisionsConfig = {
@@ -389,6 +415,7 @@ function createInitialStore(): AdminStore {
 
 let store: AdminStore = createInitialStore();
 let samplePngBuffer: Buffer;
+let mockedStagingBuffer: Buffer | null = null;
 const revalidationCalls: string[][] = [];
 const uploadedPublicObjects: Array<{ key: string; contentType: string; size: number }> = [];
 const deletedStorageObjects: Array<{ bucket: string; key: string }> = [];
@@ -406,6 +433,16 @@ function getTableRows(table: unknown): Record<string, unknown>[] {
   throw new Error('Unsupported table in admin integration test DB mock');
 }
 
+function compareSortableValues(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+  if (a === null || a === undefined) return 1;
+  if (b === null || b === undefined) return -1;
+  if (a instanceof Date && b instanceof Date) return a.getTime() - b.getTime();
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
+  return String(a).localeCompare(String(b));
+}
+
 function createInMemoryAdminDb() {
   return {
     execute: async () => [{ '?column?': 1 }],
@@ -414,6 +451,7 @@ function createInMemoryAdminDb() {
         let whereClause: SQL | undefined;
         let limitValue: number | undefined;
         let offsetValue: number | undefined;
+        let orderSpecs: Array<{ key: string; dir: 'asc' | 'desc' }> = [];
         let reverseOrder = false;
 
         const run = () => {
@@ -423,6 +461,16 @@ function createInMemoryAdminDb() {
           }
           if (reverseOrder) {
             rows = [...rows].reverse();
+          } else if (orderSpecs.length > 0) {
+            rows = [...rows].sort((a, b) => {
+              for (const spec of orderSpecs) {
+                const cmp = compareSortableValues(a[spec.key], b[spec.key]);
+                if (cmp !== 0) {
+                  return spec.dir === 'asc' ? cmp : -cmp;
+                }
+              }
+              return 0;
+            });
           }
           const start = offsetValue ?? 0;
           const end = limitValue !== undefined ? start + limitValue : undefined;
@@ -434,8 +482,23 @@ function createInMemoryAdminDb() {
             whereClause = cond;
             return chain;
           },
-          orderBy(..._cols: unknown[]) {
-            reverseOrder = table === auditLogs;
+          orderBy(...cols: unknown[]) {
+            if (table === auditLogs) {
+              reverseOrder = true;
+              return chain;
+            }
+            orderSpecs = cols
+              .map((col) => {
+                if (!col || typeof col !== 'object') return null;
+                const { sql: orderSql } = dialect.sqlToQuery(col as SQL);
+                const match = orderSql.trim().match(/^(.+?)\s+(asc|desc)$/i);
+                if (!match?.[1] || !match[2]) return null;
+                return {
+                  key: resolveColKey(match[1]),
+                  dir: match[2].toLowerCase() as 'asc' | 'desc',
+                };
+              })
+              .filter((spec): spec is { key: string; dir: 'asc' | 'desc' } => spec !== null);
             return chain;
           },
           limit(n: number) {
@@ -539,14 +602,14 @@ vi.mock('../../src/services/storage.service.js', async (importOriginal) => {
       }
       return {
         uploadUrl: 'https://r2.example.com/presigned-put',
-        key: 'staging/media/mock-staging-key.png',
+        key: `${input.keyPrefix ?? 'staging/media'}/mock-staging-key.png`,
         bucket: 'fit-sixes-private',
         expiresIn: 300,
         contentType: input.contentType,
         maxBytes: input.maxBytes ?? 10 * 1024 * 1024,
       };
     }),
-    getObjectBuffer: vi.fn(async () => samplePngBuffer),
+    getObjectBuffer: vi.fn(async () => mockedStagingBuffer ?? samplePngBuffer),
     uploadToPublicBucket: vi.fn(async (key: string, body: Buffer, contentType: string) => {
       uploadedPublicObjects.push({ key, contentType, size: body.length });
       return `https://cdn.fitsixes.lk/${key}`;
@@ -624,6 +687,7 @@ describe('Admin CMS integration (/api/v1/admin/*)', () => {
 
   beforeEach(() => {
     store = createInitialStore();
+    mockedStagingBuffer = null;
     revalidationCalls.length = 0;
     uploadedPublicObjects.length = 0;
     deletedStorageObjects.length = 0;
@@ -774,10 +838,13 @@ describe('Admin CMS integration (/api/v1/admin/*)', () => {
         heroBadgeText: 'Date announcing soon',
         isPreviewMode: true,
       });
+      expect(typeof store.auditLogs[0]!.beforeState!.updatedAt).toBe('string');
       expect(store.auditLogs[0]!.afterState).toMatchObject({
         heroBadgeText: 'December 20, 2026',
         isPreviewMode: false,
       });
+      expect(typeof store.auditLogs[0]!.afterState!.eventStartAt).toBe('string');
+      expect(typeof store.auditLogs[0]!.afterState!.updatedAt).toBe('string');
     });
 
     it('performs full CRUD on winners with audit logs and revalidation', async () => {
@@ -1133,6 +1200,568 @@ describe('Admin CMS integration (/api/v1/admin/*)', () => {
         action: 'ANNOUNCEMENT_CREATED',
       });
       expect(filteredRes.json().pagination.total).toBe(1);
+    });
+  });
+
+  describe('Admin Read/List Endpoints & RBAC', () => {
+    it('enforces RBAC across all 7 new GET endpoints (REVIEWER allowed on announcements only)', async () => {
+      const adminOnlyGetUrls = [
+        '/api/v1/admin/event-config',
+        '/api/v1/admin/winners',
+        '/api/v1/admin/partners',
+        '/api/v1/admin/media',
+        '/api/v1/admin/stats',
+        '/api/v1/admin/users',
+      ];
+
+      for (const url of [...adminOnlyGetUrls, '/api/v1/admin/announcements']) {
+        const unauthRes = await app.inject({ method: 'GET', url });
+        expect(unauthRes.statusCode).toBe(401);
+        expect(unauthRes.headers['cache-control']).toBe('no-store');
+
+        for (const authHeader of [captainAuth, scorerAuth]) {
+          const forbiddenRes = await app.inject({
+            method: 'GET',
+            url,
+            headers: { authorization: authHeader },
+          });
+          expect(forbiddenRes.statusCode).toBe(403);
+          expect(forbiddenRes.headers['cache-control']).toBe('no-store');
+        }
+      }
+
+      for (const url of adminOnlyGetUrls) {
+        const revDenied = await app.inject({
+          method: 'GET',
+          url,
+          headers: { authorization: reviewerAuth },
+        });
+        expect(revDenied.statusCode).toBe(403);
+        expect(revDenied.headers['cache-control']).toBe('no-store');
+      }
+
+      const revAnnouncements = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/announcements',
+        headers: { authorization: reviewerAuth },
+      });
+      expect(revAnnouncements.statusCode).toBe(200);
+      expect(revAnnouncements.headers['cache-control']).toBe('no-store');
+    });
+
+    it('returns active event configuration from GET /api/v1/admin/event-config', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/event-config',
+        headers: { authorization: adminAuth },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.json().data).toMatchObject({
+        id: EVENT_CONFIG_ID,
+        editionYear: 2026,
+        eventName: 'FIT Sixes 2K26',
+        howToRegisterMd: '## Steps',
+        updatedBy: ADMIN_ID,
+        divisionsConfig: sampleDivisionsConfig,
+      });
+    });
+
+    it('lists, filters, sorts, and paginates winners, partners, media, stats, and announcements', async () => {
+      const now = new Date('2026-11-10T10:00:00.000Z');
+      store.winners.push(
+        {
+          id: randomUUID(),
+          editionYear: 2024,
+          division: 'MENS',
+          title: "2024 Men's Champions",
+          teamName: 'Alpha',
+          runnerUpTeamName: 'Beta',
+          imageUrl: '/images/2024-men-s-champions.webp',
+          sortOrder: 2,
+          isPublished: true,
+          createdAt: now,
+        },
+        {
+          id: randomUUID(),
+          editionYear: 2025,
+          division: 'WOMENS',
+          title: "2025 Women's Champions",
+          teamName: 'Gamma',
+          runnerUpTeamName: null,
+          imageUrl: '/images/2024-women-s-champions.webp',
+          sortOrder: 1,
+          isPublished: false,
+          createdAt: now,
+        },
+      );
+
+      store.partners.push(
+        {
+          id: randomUUID(),
+          editionYear: 2025,
+          name: 'Evonsys',
+          tier: 'GOLD',
+          logoUrl: '/images/evonsys.webp',
+          websiteUrl: null,
+          darkBackground: true,
+          sortOrder: 2,
+          isPublished: true,
+          createdAt: now,
+        },
+        {
+          id: randomUUID(),
+          editionYear: 2026,
+          name: 'Creative Software',
+          tier: 'PLATINUM',
+          logoUrl: '/images/creative-software.webp',
+          websiteUrl: 'https://creativesoftware.com',
+          darkBackground: false,
+          sortOrder: 1,
+          isPublished: false,
+          createdAt: now,
+        },
+      );
+
+      store.mediaAssets.push(
+        {
+          id: randomUUID(),
+          editionYear: 2025,
+          imageUrl: '/images/gallery-1.webp',
+          altText: 'Gallery 1',
+          caption: null,
+          galleryColumn: 1,
+          galleryOrder: 2,
+          showInRing: true,
+          ringOrder: 1,
+          width: 800,
+          height: 600,
+          isPublished: true,
+          createdAt: now,
+        },
+        {
+          id: randomUUID(),
+          editionYear: 2026,
+          imageUrl: '/images/gallery-2.webp',
+          altText: 'Gallery 2',
+          caption: 'Draft caption',
+          galleryColumn: 2,
+          galleryOrder: 1,
+          showInRing: false,
+          ringOrder: null,
+          width: 800,
+          height: 600,
+          isPublished: false,
+          createdAt: now,
+        },
+      );
+
+      store.siteStats.push({
+        id: randomUUID(),
+        key: 'matches',
+        label: 'Matches',
+        manualValue: 64,
+        suffix: '+',
+        backgroundImageUrl: '/images/matches.webp',
+        mode: 'AUTO_COMPUTED',
+        computedSource: 'MATCHES',
+        sortOrder: 0,
+        isPublished: false,
+      });
+
+      store.announcements.push(
+        {
+          id: randomUUID(),
+          title: 'Unpublished Draft',
+          body: 'Not yet live',
+          severity: 'INFO',
+          targetAudience: 'CAPTAINS',
+          isPinned: false,
+          publishedAt: null,
+          expiresAt: null,
+          createdBy: ADMIN_ID,
+          createdAt: new Date('2026-11-01T10:00:00.000Z'),
+        },
+        {
+          id: randomUUID(),
+          title: 'Expired Urgent',
+          body: 'Already expired',
+          severity: 'URGENT',
+          targetAudience: 'PUBLIC',
+          isPinned: true,
+          publishedAt: new Date('2026-10-01T10:00:00.000Z'),
+          expiresAt: new Date('2026-10-15T10:00:00.000Z'),
+          createdBy: REVIEWER_ID,
+          createdAt: new Date('2026-10-01T10:00:00.000Z'),
+        },
+      );
+
+      // Winners
+      const winnersAll = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/winners?sort=sortOrder:asc',
+        headers: { authorization: adminAuth },
+      });
+      expect(winnersAll.statusCode).toBe(200);
+      expect(winnersAll.json().data.map((w: Winner) => w.teamName)).toEqual(['Gamma', 'Alpha']);
+      expect(winnersAll.json().pagination.total).toBe(2);
+
+      const winnersFiltered = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/winners?year=2024&division=MENS&isPublished=true',
+        headers: { authorization: adminAuth },
+      });
+      expect(winnersFiltered.statusCode).toBe(200);
+      expect(winnersFiltered.json().data).toHaveLength(1);
+      expect(winnersFiltered.json().data[0].teamName).toBe('Alpha');
+
+      // Partners
+      const partnersRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/partners?tier=GOLD&isPublished=true',
+        headers: { authorization: adminAuth },
+      });
+      expect(partnersRes.statusCode).toBe(200);
+      expect(partnersRes.json().data).toHaveLength(1);
+      expect(partnersRes.json().data[0].name).toBe('Evonsys');
+
+      // Media
+      const mediaRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/media?galleryColumn=2&showInRing=false&isPublished=false',
+        headers: { authorization: adminAuth },
+      });
+      expect(mediaRes.statusCode).toBe(200);
+      expect(mediaRes.json().data).toHaveLength(1);
+      expect(mediaRes.json().data[0].altText).toBe('Gallery 2');
+
+      // Stats (ordered by sortOrder asc, includes unpublished)
+      const statsRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/stats',
+        headers: { authorization: adminAuth },
+      });
+      expect(statsRes.statusCode).toBe(200);
+      expect(statsRes.json().data.map((s: SiteStat) => s.key)).toEqual([
+        'matches',
+        'undergraduates',
+      ]);
+      expect(statsRes.json().data[0]).toMatchObject({
+        isPublished: false,
+        mode: 'AUTO_COMPUTED',
+        computedSource: 'MATCHES',
+      });
+
+      // Announcements (includes unpublished and expired)
+      const annAll = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/announcements?page=1&limit=10',
+        headers: { authorization: reviewerAuth },
+      });
+      expect(annAll.statusCode).toBe(200);
+      expect(annAll.json().data).toHaveLength(2);
+
+      const annFiltered = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/announcements?targetAudience=PUBLIC&severity=URGENT',
+        headers: { authorization: adminAuth },
+      });
+      expect(annFiltered.statusCode).toBe(200);
+      expect(annFiltered.json().data).toHaveLength(1);
+      expect(annFiltered.json().data[0].title).toBe('Expired Urgent');
+    });
+
+    it('lists, filters, searches, and paginates users without ever leaking passwordHash', async () => {
+      const inactiveUser: User = {
+        id: randomUUID(),
+        email: 'inactive.captain@wso2.com',
+        passwordHash: 'super-secret-argon2-hash',
+        fullName: 'Inactive WSO2 Captain',
+        phone: '+94770000099',
+        organizationType: 'INDUSTRY',
+        organizationName: 'WSO2 Lanka',
+        role: 'CAPTAIN',
+        emailVerifiedAt: null,
+        isActive: false,
+        lastLoginAt: null,
+        createdAt: new Date('2026-11-05T10:00:00.000Z'),
+        updatedAt: new Date('2026-11-05T10:00:00.000Z'),
+      };
+      store.users.push(inactiveUser);
+
+      const allRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users?page=1&limit=2&sort=email:asc',
+        headers: { authorization: adminAuth },
+      });
+      expect(allRes.statusCode).toBe(200);
+      expect(allRes.json().data).toHaveLength(2);
+      expect(allRes.json().pagination).toEqual({
+        page: 1,
+        limit: 2,
+        total: 5,
+        totalPages: 3,
+      });
+      for (const user of allRes.json().data as Array<Record<string, unknown>>) {
+        expect('passwordHash' in user).toBe(false);
+        expect(user.passwordHash).toBeUndefined();
+      }
+
+      const searchRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users?role=CAPTAIN&isActive=false&search=wso2',
+        headers: { authorization: adminAuth },
+      });
+      expect(searchRes.statusCode).toBe(200);
+      expect(searchRes.json().data).toHaveLength(1);
+      expect(searchRes.json().data[0]).toMatchObject({
+        id: inactiveUser.id,
+        email: 'inactive.captain@wso2.com',
+        organizationName: 'WSO2 Lanka',
+        isActive: false,
+      });
+      expect('passwordHash' in searchRes.json().data[0]).toBe(false);
+    });
+  });
+
+  describe('General CMS Asset Uploads & Flexible Asset URLs', () => {
+    it('presigns and finalizes staged CMS assets without creating media_assets rows', async () => {
+      const presignRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/presign',
+        headers: { authorization: adminAuth },
+        payload: {
+          contentType: 'image/png',
+          contentLength: 1_500_000,
+          folder: 'winners',
+        },
+      });
+      expect(presignRes.statusCode).toBe(200);
+      expect(presignRes.headers['cache-control']).toBe('no-store');
+      expect(presignRes.json().data).toMatchObject({
+        uploadUrl: 'https://r2.example.com/presigned-put',
+        stagingKey: 'staging/winners/mock-staging-key.png',
+        folder: 'winners',
+      });
+
+      const tooLarge = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/presign',
+        headers: { authorization: adminAuth },
+        payload: {
+          contentType: 'image/png',
+          contentLength: 11_000_000,
+          folder: 'stats',
+        },
+      });
+      expect(tooLarge.statusCode).toBe(413);
+
+      const svgDisallowedForWinners = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/presign',
+        headers: { authorization: adminAuth },
+        payload: {
+          contentType: 'image/svg+xml',
+          contentLength: 1024,
+          folder: 'winners',
+        },
+      });
+      expect(svgDisallowedForWinners.statusCode).toBe(400);
+
+      const finalizeRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/finalize',
+        headers: { authorization: adminAuth },
+        payload: {
+          stagingKey: presignRes.json().data.stagingKey,
+          folder: 'winners',
+        },
+      });
+      expect(finalizeRes.statusCode).toBe(201);
+      expect(finalizeRes.json().data).toMatchObject({
+        width: 12,
+        height: 8,
+        contentType: 'image/webp',
+      });
+      expect(finalizeRes.json().data.url).toMatch(
+        /^https:\/\/cdn\.fitsixes\.lk\/winners\/.+\.webp$/,
+      );
+      expect(deletedStorageObjects).toEqual([
+        { bucket: 'fit-sixes-private', key: 'staging/winners/mock-staging-key.png' },
+      ]);
+      expect(store.mediaAssets).toHaveLength(0);
+      expect(revalidationCalls).toHaveLength(0);
+
+      const badStagingRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/finalize',
+        headers: { authorization: adminAuth },
+        payload: {
+          stagingKey: 'slips/private.png',
+          folder: 'winners',
+        },
+      });
+      expect(badStagingRes.statusCode).toBe(400);
+    });
+
+    it('allows sanitized SVG uploads for partners only and supports multipart uploads on /uploads/finalize', async () => {
+      const dirtySvg = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><script>alert(1)</script><rect width="40" height="20" onload="evil()"/></svg>',
+        'utf8',
+      );
+      mockedStagingBuffer = dirtySvg;
+
+      const presignSvg = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/presign',
+        headers: { authorization: adminAuth },
+        payload: {
+          contentType: 'image/svg+xml',
+          contentLength: dirtySvg.length,
+          folder: 'partners',
+        },
+      });
+      expect(presignSvg.statusCode).toBe(200);
+
+      const finalizePartnerSvg = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/finalize',
+        headers: { authorization: adminAuth },
+        payload: {
+          stagingKey: presignSvg.json().data.stagingKey,
+          folder: 'partners',
+        },
+      });
+      expect(finalizePartnerSvg.statusCode).toBe(201);
+      expect(finalizePartnerSvg.json().data.contentType).toBe('image/svg+xml');
+      expect(finalizePartnerSvg.json().data.url).toMatch(
+        /^https:\/\/cdn\.fitsixes\.lk\/partners\/.+\.svg$/,
+      );
+
+      const finalizeWinnerSvg = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/finalize',
+        headers: { authorization: adminAuth },
+        payload: {
+          stagingKey: presignSvg.json().data.stagingKey,
+          folder: 'winners',
+        },
+      });
+      expect(finalizeWinnerSvg.statusCode).toBe(400);
+
+      // Multipart upload (<4 MB)
+      const { payload, contentType } = buildMultipartPayload(
+        { folder: 'stats' },
+        samplePngBuffer,
+      );
+      const multipartRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/uploads/finalize',
+        headers: {
+          authorization: adminAuth,
+          'content-type': contentType,
+        },
+        payload,
+      });
+      expect(multipartRes.statusCode).toBe(201);
+      expect(multipartRes.json().data).toMatchObject({
+        width: 12,
+        height: 8,
+        contentType: 'image/webp',
+      });
+      expect(multipartRes.json().data.url).toMatch(
+        /^https:\/\/cdn\.fitsixes\.lk\/stats\/.+\.webp$/,
+      );
+      expect(store.mediaAssets).toHaveLength(0);
+    });
+
+    it('accepts safe /images/... paths and rejects unsafe schemes/traversal in CMS asset URLs', async () => {
+      const winnerRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/winners',
+        headers: { authorization: adminAuth },
+        payload: {
+          editionYear: 2024,
+          division: 'MENS',
+          title: "2024 men's champions",
+          teamName: 'Sysco LABS',
+          imageUrl: '/images/2024-men-s-champions.webp',
+        },
+      });
+      expect(winnerRes.statusCode).toBe(201);
+      expect(winnerRes.json().data.imageUrl).toBe('/images/2024-men-s-champions.webp');
+
+      const partnerRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/partners',
+        headers: { authorization: adminAuth },
+        payload: {
+          editionYear: 2025,
+          name: 'Evonsys',
+          tier: 'GOLD',
+          logoUrl: '/images/evonsys.webp',
+        },
+      });
+      expect(partnerRes.statusCode).toBe(201);
+      expect(partnerRes.json().data.logoUrl).toBe('/images/evonsys.webp');
+
+      const statRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/admin/stats/${STAT_ID}`,
+        headers: { authorization: adminAuth },
+        payload: {
+          backgroundImageUrl: '/images/a-team-walking-onto-the-ground.webp',
+        },
+      });
+      expect(statRes.statusCode).toBe(200);
+      expect(statRes.json().data.backgroundImageUrl).toBe(
+        '/images/a-team-walking-onto-the-ground.webp',
+      );
+
+      const unsafeUrls = [
+        '/images/../etc/passwd',
+        '//evil.example.com/images/hack.webp',
+        'javascript:alert(1)',
+        'data:image/png;base64,iVBORw0KGgo=',
+        '/other/image.webp',
+      ];
+      for (const badUrl of unsafeUrls) {
+        const badWinner = await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/winners',
+          headers: { authorization: adminAuth },
+          payload: {
+            editionYear: 2024,
+            division: 'MENS',
+            title: 'Bad URL',
+            teamName: 'Bad Team',
+            imageUrl: badUrl,
+          },
+        });
+        expect(badWinner.statusCode).toBe(400);
+
+        const badPartner = await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/partners',
+          headers: { authorization: adminAuth },
+          payload: {
+            editionYear: 2025,
+            name: 'Bad Partner',
+            tier: 'GOLD',
+            logoUrl: badUrl,
+          },
+        });
+        expect(badPartner.statusCode).toBe(400);
+
+        const badStat = await app.inject({
+          method: 'PATCH',
+          url: `/api/v1/admin/stats/${STAT_ID}`,
+          headers: { authorization: adminAuth },
+          payload: { backgroundImageUrl: badUrl },
+        });
+        expect(badStat.statusCode).toBe(400);
+      }
     });
   });
 });

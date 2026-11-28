@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
 import type { FastifyRequest } from 'fastify';
-import { AuthError } from '../../lib/errors.js';
+import { AuthError, ValidationError } from '../../lib/errors.js';
 
 export interface AdminActorContext {
   actorUserId: string;
@@ -55,4 +55,21 @@ export function toAuditSnapshot<T extends object>(record: T): Record<string, unk
   }
 
   return snapshot;
+}
+
+/**
+ * Validates and normalizes a staging R2 object key under the `staging/` prefix.
+ */
+export function normalizeStagingKey(rawKey: string): string {
+  const trimmed = rawKey.trim().replace(/^\/+|\/+$/g, '');
+  if (!trimmed || trimmed.includes('..') || !trimmed.startsWith('staging/')) {
+    throw new ValidationError('Invalid staging object key', [
+      {
+        field: 'stagingKey',
+        issue: 'INVALID_STAGING_KEY',
+        message: 'stagingKey must reference an object inside the staging/ prefix',
+      },
+    ]);
+  }
+  return trimmed;
 }

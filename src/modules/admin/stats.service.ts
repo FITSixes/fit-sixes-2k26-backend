@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { asc, eq } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { siteStats, type SiteStat } from '../../db/schema/index.js';
 import { NotFoundError } from '../../lib/errors.js';
@@ -9,6 +9,13 @@ import {
 } from '../../services/revalidation.service.js';
 import type { UpdateStatBody } from './admin.schemas.js';
 import { toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
+
+/**
+ * Returns all site stat rows ordered by sortOrder for admin CMS management.
+ */
+export async function listAdminStats(): Promise<SiteStat[]> {
+  return db.select().from(siteStats).orderBy(asc(siteStats.sortOrder), asc(siteStats.key));
+}
 
 export async function updateStat(
   statId: string,

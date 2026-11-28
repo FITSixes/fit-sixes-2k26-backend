@@ -1,14 +1,75 @@
-import { eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { partners, type Partner } from '../../db/schema/index.js';
 import { NotFoundError } from '../../lib/errors.js';
+import { paginatedQuery, parsePagination, parseSortOrder } from '../../lib/pagination.js';
+import type { PaginationMeta } from '../../lib/response.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import {
   triggerRevalidation,
   type RevalidationLogger,
 } from '../../services/revalidation.service.js';
-import type { CreatePartnerBody, UpdatePartnerBody } from './admin.schemas.js';
+import type {
+  AdminPartnersQuery,
+  CreatePartnerBody,
+  UpdatePartnerBody,
+} from './admin.schemas.js';
 import { toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
+
+const PARTNER_SORT_FIELDS = ['sortOrder', 'editionYear', 'name', 'tier', 'createdAt'] as const;
+
+const PARTNER_SORT_COLUMNS = {
+  sortOrder: partners.sortOrder,
+  editionYear: partners.editionYear,
+  name: partners.name,
+  tier: partners.tier,
+  createdAt: partners.createdAt,
+} as const;
+
+/**
+ * Returns a paginated list of partners (including unpublished) for admin management.
+ */
+export async function listAdminPartners(
+  query: AdminPartnersQuery,
+): Promise<{ items: Partner[]; pagination: PaginationMeta }> {
+  const conditions: SQL[] = [];
+
+  if (query.year !== undefined) {
+    conditions.push(eq(partners.editionYear, query.year));
+  }
+  if (query.tier !== undefined) {
+    conditions.push(eq(partners.tier, query.tier));
+  }
+  if (query.isPublished !== undefined) {
+    conditions.push(eq(partners.isPublished, query.isPublished));
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+  const { page, limit } = parsePagination({ page: query.page, limit: query.limit });
+  const { field, direction } = parseSortOrder(query.sort, PARTNER_SORT_FIELDS, 'sortOrder', 'asc');
+  const sortColumn = PARTNER_SORT_COLUMNS[field];
+  const primaryOrder = direction === 'asc' ? asc(sortColumn) : desc(sortColumn);
+
+  return paginatedQuery({
+    page,
+    limit,
+    fetchItems: ({ limit: pageLimit, offset }) =>
+      db
+        .select()
+        .from(partners)
+        .where(whereClause)
+        .orderBy(primaryOrder, asc(partners.name))
+        .limit(pageLimit)
+        .offset(offset),
+    fetchCount: async () => {
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(partners)
+        .where(whereClause);
+      return row?.count ?? 0;
+    },
+  });
+}
 
 export async function createPartner(
   input: CreatePartnerBody,

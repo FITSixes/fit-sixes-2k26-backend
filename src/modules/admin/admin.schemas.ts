@@ -26,6 +26,44 @@ const optionalNullableStringField = (maxLength: number) =>
 
 const isoDatetimeSchema = z.string().datetime({ offset: true });
 
+const SAFE_RELATIVE_IMAGE_PATH_REGEX = /^\/images\/[^\s?#]+(?:\?[^\s#]*)?$/;
+
+function isValidAssetUrl(value: string): boolean {
+  const lower = value.toLowerCase();
+  if (lower.startsWith('javascript:') || lower.startsWith('data:')) {
+    return false;
+  }
+
+  if (value.startsWith('/')) {
+    if (
+      value.startsWith('//') ||
+      value.includes('//') ||
+      value.includes('..') ||
+      value.includes('\\') ||
+      !value.startsWith('/images/')
+    ) {
+      return false;
+    }
+    return SAFE_RELATIVE_IMAGE_PATH_REGEX.test(value);
+  }
+
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export const assetUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2048)
+  .refine(isValidAssetUrl, {
+    message: 'Must be a valid http(s):// URL or a safe /images/... path',
+  });
+
 export const winnerIdParamsSchema = z.object({
   winnerId: z.string().uuid(),
 });
@@ -99,7 +137,7 @@ export const createWinnerSchema = z.object({
   title: z.string().trim().min(1).max(100),
   teamName: z.string().trim().min(1).max(120),
   runnerUpTeamName: z.string().trim().min(1).max(120).nullable().optional(),
-  imageUrl: z.string().trim().url(),
+  imageUrl: assetUrlSchema,
   sortOrder: z.coerce.number().int().min(0).max(32767).default(0),
   isPublished: z.boolean().default(true),
 });
@@ -110,7 +148,7 @@ export const createPartnerSchema = z.object({
   editionYear: z.coerce.number().int().min(2018).max(2100),
   name: z.string().trim().min(1).max(120),
   tier: z.enum(['PLATINUM', 'GOLD', 'SILVER', 'BRONZE', 'MEDIA', 'OTHER']),
-  logoUrl: z.string().trim().url(),
+  logoUrl: assetUrlSchema,
   websiteUrl: z.string().trim().url().nullable().optional(),
   darkBackground: z.boolean().default(false),
   sortOrder: z.coerce.number().int().min(0).max(32767).default(0),
@@ -155,7 +193,7 @@ export const updateStatSchema = z.object({
   label: z.string().trim().min(1).max(60).optional(),
   manualValue: z.coerce.number().int().min(0).optional(),
   suffix: z.string().trim().max(8).optional(),
-  backgroundImageUrl: z.string().trim().url().optional(),
+  backgroundImageUrl: assetUrlSchema.optional(),
   mode: z.enum(['MANUAL', 'AUTO_COMPUTED']).optional(),
   computedSource: z.enum(['PARTICIPANTS', 'MATCHES', 'ORGANIZATIONS']).nullable().optional(),
   sortOrder: z.coerce.number().int().min(0).max(32767).optional(),
@@ -213,6 +251,105 @@ export const adminTeamsQuerySchema = z.object({
   sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
 });
 
+export const adminWinnersQuerySchema = z.object({
+  year: optionalEmptyToUndefined(z.coerce.number().int().min(2018).max(2100)),
+  division: optionalEmptyToUndefined(z.enum(['MENS', 'WOMENS'])),
+  isPublished: optionalEmptyToUndefined(booleanField),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+  sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
+});
+
+export const adminPartnersQuerySchema = z.object({
+  year: optionalEmptyToUndefined(z.coerce.number().int().min(2018).max(2100)),
+  tier: optionalEmptyToUndefined(
+    z.enum(['PLATINUM', 'GOLD', 'SILVER', 'BRONZE', 'MEDIA', 'OTHER']),
+  ),
+  isPublished: optionalEmptyToUndefined(booleanField),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+  sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
+});
+
+export const adminMediaQuerySchema = z.object({
+  year: optionalEmptyToUndefined(z.coerce.number().int().min(2018).max(2100)),
+  galleryColumn: optionalEmptyToUndefined(z.coerce.number().int().min(1).max(3)),
+  showInRing: optionalEmptyToUndefined(booleanField),
+  isPublished: optionalEmptyToUndefined(booleanField),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+  sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
+});
+
+export const adminAnnouncementsQuerySchema = z.object({
+  targetAudience: optionalEmptyToUndefined(z.enum(['ALL', 'CAPTAINS', 'PUBLIC'])),
+  severity: optionalEmptyToUndefined(z.enum(['INFO', 'WARNING', 'URGENT'])),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+  sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
+});
+
+export const adminUsersQuerySchema = z.object({
+  role: optionalEmptyToUndefined(z.enum(USER_ROLES)),
+  isActive: optionalEmptyToUndefined(booleanField),
+  search: optionalEmptyToUndefined(z.string().trim().min(1).max(120)),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+  sort: optionalEmptyToUndefined(z.string().trim().min(1).max(40)),
+});
+
+export const UPLOAD_FOLDERS = ['winners', 'partners', 'stats'] as const;
+export type UploadFolder = (typeof UPLOAD_FOLDERS)[number];
+
+export const presignUploadSchema = z
+  .object({
+    contentType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml']),
+    contentLength: z.coerce.number().int().positive(),
+    folder: z.enum(UPLOAD_FOLDERS),
+  })
+  .superRefine((value, ctx) => {
+    if (value.contentType === 'image/svg+xml' && value.folder !== 'partners') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['contentType'],
+        message: 'SVG uploads are only permitted for the partners folder',
+      });
+    }
+  });
+
+export const finalizeUploadMultipartSchema = z.object({
+  folder: z.enum(UPLOAD_FOLDERS),
+});
+
+export const finalizeUploadStagingSchema = finalizeUploadMultipartSchema.extend({
+  stagingKey: z.string().trim().min(1).max(500),
+});
+
 export const reviewTeamSchema = z
   .object({
     decision: z.enum(['APPROVE', 'REQUEST_CHANGES', 'REJECT', 'WAITLIST']),
@@ -248,4 +385,12 @@ export type UpdateUserRoleBody = z.infer<typeof updateUserRoleSchema>;
 export type AuditLogsQuery = z.infer<typeof auditLogsQuerySchema>;
 export type TeamIdParams = z.infer<typeof teamIdParamsSchema>;
 export type AdminTeamsQuery = z.infer<typeof adminTeamsQuerySchema>;
+export type AdminWinnersQuery = z.infer<typeof adminWinnersQuerySchema>;
+export type AdminPartnersQuery = z.infer<typeof adminPartnersQuerySchema>;
+export type AdminMediaQuery = z.infer<typeof adminMediaQuerySchema>;
+export type AdminAnnouncementsQuery = z.infer<typeof adminAnnouncementsQuerySchema>;
+export type AdminUsersQuery = z.infer<typeof adminUsersQuerySchema>;
+export type PresignUploadBody = z.infer<typeof presignUploadSchema>;
+export type FinalizeUploadMultipartBody = z.infer<typeof finalizeUploadMultipartSchema>;
+export type FinalizeUploadStagingBody = z.infer<typeof finalizeUploadStagingSchema>;
 export type ReviewTeamBody = z.infer<typeof reviewTeamSchema>;
