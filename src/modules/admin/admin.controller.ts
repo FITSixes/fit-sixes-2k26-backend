@@ -4,11 +4,14 @@ import { created, paginated, success } from '../../lib/response.js';
 import {
   createMediaMetadataSchema,
   createMediaSchema,
+  type AdminTeamsQuery,
   type AuditLogsQuery,
   type CreateAnnouncementBody,
   type CreatePartnerBody,
   type CreateWinnerBody,
   type PresignMediaBody,
+  type ReviewTeamBody,
+  type TeamIdParams,
   type UpdateAnnouncementBody,
   type UpdateEventConfigBody,
   type UpdateMediaBody,
@@ -34,6 +37,11 @@ import {
 } from './media.service.js';
 import { createPartner, deletePartner, updatePartner } from './partners.service.js';
 import { updateStat } from './stats.service.js';
+import {
+  getAdminTeamDetail,
+  listAdminTeams,
+  reviewTeam,
+} from './teams-review.service.js';
 import { updateUserRole } from './users.service.js';
 import { createWinner, deleteWinner, updateWinner } from './winners.service.js';
 
@@ -225,4 +233,29 @@ export async function listAuditLogsHandler(
 ): Promise<FastifyReply> {
   const result = await listAuditLogs(request.query);
   return paginated(reply, result.items, result.pagination);
+}
+
+export async function listTeamsHandler(
+  request: FastifyRequest<{ Querystring: AdminTeamsQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const result = await listAdminTeams(request.query);
+  return paginated(reply, result.items, result.pagination);
+}
+
+export async function getTeamDetailHandler(
+  request: FastifyRequest<{ Params: TeamIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const team = await getAdminTeamDetail(request.params.teamId);
+  return success(reply, team);
+}
+
+export async function reviewTeamHandler(
+  request: FastifyRequest<{ Params: TeamIdParams; Body: ReviewTeamBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractAdminActor(request);
+  const result = await reviewTeam(request.params.teamId, request.body, actor, request.log);
+  return success(reply, result);
 }
