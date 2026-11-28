@@ -59,6 +59,7 @@ export const divisionRuleSchema = z
     minSquadSize: z.number().int().min(6).max(12).default(6),
     maxSquadSize: z.number().int().min(6).max(12).default(8),
     oversPerInnings: z.number().int().min(1).max(10).default(5),
+    allowWaitlist: z.boolean().optional(),
   })
   .refine((val) => val.maxSquadSize >= val.minSquadSize, {
     message: 'maxSquadSize must be greater than or equal to minSquadSize',
