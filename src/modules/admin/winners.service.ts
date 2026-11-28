@@ -1,14 +1,74 @@
-import { eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { winners, type Winner } from '../../db/schema/index.js';
 import { NotFoundError } from '../../lib/errors.js';
+import { paginatedQuery, parsePagination, parseSortOrder } from '../../lib/pagination.js';
+import type { PaginationMeta } from '../../lib/response.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import {
   triggerRevalidation,
   type RevalidationLogger,
 } from '../../services/revalidation.service.js';
-import type { CreateWinnerBody, UpdateWinnerBody } from './admin.schemas.js';
+import type {
+  AdminWinnersQuery,
+  CreateWinnerBody,
+  UpdateWinnerBody,
+} from './admin.schemas.js';
 import { toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
+
+const WINNER_SORT_FIELDS = ['sortOrder', 'editionYear', 'teamName', 'createdAt'] as const;
+
+const WINNER_SORT_COLUMNS = {
+  sortOrder: winners.sortOrder,
+  editionYear: winners.editionYear,
+  teamName: winners.teamName,
+  createdAt: winners.createdAt,
+} as const;
+
+/**
+ * Returns a paginated list of winners (including unpublished) for admin management.
+ */
+export async function listAdminWinners(
+  query: AdminWinnersQuery,
+): Promise<{ items: Winner[]; pagination: PaginationMeta }> {
+  const conditions: SQL[] = [];
+
+  if (query.year !== undefined) {
+    conditions.push(eq(winners.editionYear, query.year));
+  }
+  if (query.division !== undefined) {
+    conditions.push(eq(winners.division, query.division));
+  }
+  if (query.isPublished !== undefined) {
+    conditions.push(eq(winners.isPublished, query.isPublished));
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+  const { page, limit } = parsePagination({ page: query.page, limit: query.limit });
+  const { field, direction } = parseSortOrder(query.sort, WINNER_SORT_FIELDS, 'sortOrder', 'asc');
+  const sortColumn = WINNER_SORT_COLUMNS[field];
+  const primaryOrder = direction === 'asc' ? asc(sortColumn) : desc(sortColumn);
+
+  return paginatedQuery({
+    page,
+    limit,
+    fetchItems: ({ limit: pageLimit, offset }) =>
+      db
+        .select()
+        .from(winners)
+        .where(whereClause)
+        .orderBy(primaryOrder, desc(winners.editionYear))
+        .limit(pageLimit)
+        .offset(offset),
+    fetchCount: async () => {
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(winners)
+        .where(whereClause);
+      return row?.count ?? 0;
+    },
+  });
+}
 
 export async function createWinner(
   input: CreateWinnerBody,

@@ -11,10 +11,19 @@ import {
   deleteMediaHandler,
   deletePartnerHandler,
   deleteWinnerHandler,
+  finalizeUploadHandler,
+  getEventConfigHandler,
   getTeamDetailHandler,
+  listAnnouncementsHandler,
   listAuditLogsHandler,
+  listMediaHandler,
+  listPartnersHandler,
+  listStatsHandler,
   listTeamsHandler,
+  listUsersHandler,
+  listWinnersHandler,
   presignMediaHandler,
+  presignUploadHandler,
   reviewTeamHandler,
   updateAnnouncementHandler,
   updateEventConfigHandler,
@@ -25,7 +34,12 @@ import {
   updateWinnerHandler,
 } from './admin.controller.js';
 import {
+  adminAnnouncementsQuerySchema,
+  adminMediaQuerySchema,
+  adminPartnersQuerySchema,
   adminTeamsQuerySchema,
+  adminUsersQuerySchema,
+  adminWinnersQuerySchema,
   announcementIdParamsSchema,
   auditLogsQuerySchema,
   createAnnouncementSchema,
@@ -34,6 +48,7 @@ import {
   mediaIdParamsSchema,
   partnerIdParamsSchema,
   presignMediaSchema,
+  presignUploadSchema,
   reviewTeamSchema,
   statIdParamsSchema,
   teamIdParamsSchema,
@@ -53,6 +68,8 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   typedApp.addHook('onRequest', authorize('ADMIN'));
 
   // Event configuration
+  typedApp.get('/event-config', getEventConfigHandler);
+
   typedApp.put(
     '/event-config',
     {
@@ -64,6 +81,16 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   );
 
   // Winners CRUD
+  typedApp.get(
+    '/winners',
+    {
+      schema: {
+        querystring: adminWinnersQuerySchema,
+      },
+    },
+    listWinnersHandler,
+  );
+
   typedApp.post(
     '/winners',
     {
@@ -96,6 +123,16 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   );
 
   // Partners CRUD
+  typedApp.get(
+    '/partners',
+    {
+      schema: {
+        querystring: adminPartnersQuerySchema,
+      },
+    },
+    listPartnersHandler,
+  );
+
   typedApp.post(
     '/partners',
     {
@@ -128,6 +165,16 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   );
 
   // Media presign + CRUD
+  typedApp.get(
+    '/media',
+    {
+      schema: {
+        querystring: adminMediaQuerySchema,
+      },
+    },
+    listMediaHandler,
+  );
+
   typedApp.post(
     '/media/presign',
     {
@@ -161,7 +208,22 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
     deleteMediaHandler,
   );
 
+  // General CMS asset uploads (winners, partners, stats)
+  typedApp.post(
+    '/uploads/presign',
+    {
+      schema: {
+        body: presignUploadSchema,
+      },
+    },
+    presignUploadHandler,
+  );
+
+  typedApp.post('/uploads/finalize', finalizeUploadHandler);
+
   // Site stats
+  typedApp.get('/stats', listStatsHandler);
+
   typedApp.patch(
     '/stats/:statId',
     {
@@ -174,6 +236,16 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   );
 
   // User role governance
+  typedApp.get(
+    '/users',
+    {
+      schema: {
+        querystring: adminUsersQuerySchema,
+      },
+    },
+    listUsersHandler,
+  );
+
   typedApp.patch(
     '/users/:userId/role',
     {
@@ -200,6 +272,16 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
 const announcementAdminRoutes: FastifyPluginAsync = async (app) => {
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
   typedApp.addHook('onRequest', authorize('REVIEWER', 'ADMIN'));
+
+  typedApp.get(
+    '/announcements',
+    {
+      schema: {
+        querystring: adminAnnouncementsQuerySchema,
+      },
+    },
+    listAnnouncementsHandler,
+  );
 
   typedApp.post(
     '/announcements',
