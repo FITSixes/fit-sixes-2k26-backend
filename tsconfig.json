@@ -4,6 +4,7 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "lib": ["ES2023"],
+    "jsx": "react-jsx",
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "esModuleInterop": true,
@@ -16,6 +17,7 @@
   },
   "include": [
     "src/**/*.ts",
+    "src/**/*.tsx",
     "api/**/*.ts",
     "tests/**/*.ts",
     "drizzle.config.ts",
