@@ -1,0 +1,205 @@
+import { z } from 'zod';
+import { PAGINATION_DEFAULTS, USER_ROLES } from '../../config/constants.js';
+
+const booleanField = z.preprocess((value) => {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  return value;
+}, z.boolean());
+
+const optionalNullableIntField = z.preprocess((value) => {
+  if (value === '' || value === undefined) {
+    return undefined;
+  }
+  return value;
+}, z.coerce.number().int().min(0).max(32767).nullable().optional());
+
+const optionalNullableStringField = (maxLength: number) =>
+  z.preprocess(
+    (value) => (value === '' ? null : value),
+    z.string().trim().max(maxLength).nullable().optional(),
+  );
+
+const isoDatetimeSchema = z.string().datetime({ offset: true });
+
+export const winnerIdParamsSchema = z.object({
+  winnerId: z.string().uuid(),
+});
+
+export const partnerIdParamsSchema = z.object({
+  partnerId: z.string().uuid(),
+});
+
+export const mediaIdParamsSchema = z.object({
+  mediaId: z.string().uuid(),
+});
+
+export const statIdParamsSchema = z.object({
+  statId: z.string().uuid(),
+});
+
+export const announcementIdParamsSchema = z.object({
+  announcementId: z.string().uuid(),
+});
+
+export const userIdParamsSchema = z.object({
+  userId: z.string().uuid(),
+});
+
+export const divisionRuleSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    label: z.string().trim().min(1).max(80),
+    feeAmountLkr: z.number().int().min(0),
+    maxTeams: z.number().int().min(1),
+    minSquadSize: z.number().int().min(6).max(12).default(6),
+    maxSquadSize: z.number().int().min(6).max(12).default(8),
+    oversPerInnings: z.number().int().min(1).max(10).default(5),
+  })
+  .refine((val) => val.maxSquadSize >= val.minSquadSize, {
+    message: 'maxSquadSize must be greater than or equal to minSquadSize',
+    path: ['maxSquadSize'],
+  });
+
+export const divisionsConfigSchema = z.object({
+  MENS_INDUSTRY: divisionRuleSchema,
+  WOMENS_INDUSTRY: divisionRuleSchema,
+  MENS_UNIVERSITY: divisionRuleSchema,
+  WOMENS_UNIVERSITY: divisionRuleSchema,
+});
+
+export const updateEventConfigSchema = z.object({
+  eventName: z.string().trim().min(1).max(120).optional(),
+  eventStartAt: isoDatetimeSchema.nullable().optional(),
+  timezone: z.string().trim().min(1).max(40).optional(),
+  heroBadgeText: z.string().trim().min(1).max(80).optional(),
+  isPreviewMode: z.boolean().optional(),
+  previewNoticeText: z.string().trim().min(1).max(120).optional(),
+  registrationOpenAt: isoDatetimeSchema.nullable().optional(),
+  registrationCloseAt: isoDatetimeSchema.nullable().optional(),
+  squadLockAt: isoDatetimeSchema.nullable().optional(),
+  partnerSectionLabel: z.string().trim().min(1).max(80).optional(),
+  partnerDisplayYear: z.coerce.number().int().min(2018).max(2100).optional(),
+  venueName: z.string().trim().max(160).nullable().optional(),
+  venueMapUrl: z.string().trim().url().nullable().optional(),
+  contactEmail: z.string().trim().email().max(255).nullable().optional(),
+  contactPhone: z.string().trim().max(30).nullable().optional(),
+  divisionsConfig: divisionsConfigSchema.optional(),
+  howToRegisterMd: z.string().optional(),
+});
+
+export const createWinnerSchema = z.object({
+  editionYear: z.coerce.number().int().min(2018).max(2100),
+  division: z.enum(['MENS', 'WOMENS']),
+  title: z.string().trim().min(1).max(100),
+  teamName: z.string().trim().min(1).max(120),
+  runnerUpTeamName: z.string().trim().min(1).max(120).nullable().optional(),
+  imageUrl: z.string().trim().url(),
+  sortOrder: z.coerce.number().int().min(0).max(32767).default(0),
+  isPublished: z.boolean().default(true),
+});
+
+export const updateWinnerSchema = createWinnerSchema.partial();
+
+export const createPartnerSchema = z.object({
+  editionYear: z.coerce.number().int().min(2018).max(2100),
+  name: z.string().trim().min(1).max(120),
+  tier: z.enum(['PLATINUM', 'GOLD', 'SILVER', 'BRONZE', 'MEDIA', 'OTHER']),
+  logoUrl: z.string().trim().url(),
+  websiteUrl: z.string().trim().url().nullable().optional(),
+  darkBackground: z.boolean().default(false),
+  sortOrder: z.coerce.number().int().min(0).max(32767).default(0),
+  isPublished: z.boolean().default(true),
+});
+
+export const updatePartnerSchema = createPartnerSchema.partial();
+
+export const presignMediaSchema = z.object({
+  contentType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml']),
+  contentLength: z.coerce.number().int().positive(),
+  keyPrefix: z.string().trim().min(1).max(80).optional(),
+});
+
+export const createMediaMetadataSchema = z.object({
+  editionYear: z.coerce.number().int().min(2018).max(2100).default(2026),
+  altText: z.string().trim().min(1).max(180),
+  caption: optionalNullableStringField(300),
+  galleryColumn: z.coerce.number().int().min(1).max(3),
+  galleryOrder: z.coerce.number().int().min(0).max(32767).default(0),
+  showInRing: booleanField.default(false),
+  ringOrder: optionalNullableIntField,
+  isPublished: booleanField.default(true),
+});
+
+export const createMediaSchema = createMediaMetadataSchema.extend({
+  stagingKey: z.string().trim().min(1).max(500),
+});
+
+export const updateMediaSchema = z.object({
+  editionYear: z.coerce.number().int().min(2018).max(2100).optional(),
+  altText: z.string().trim().min(1).max(180).optional(),
+  caption: z.string().trim().max(300).nullable().optional(),
+  galleryColumn: z.coerce.number().int().min(1).max(3).optional(),
+  galleryOrder: z.coerce.number().int().min(0).max(32767).optional(),
+  showInRing: z.boolean().optional(),
+  ringOrder: z.coerce.number().int().min(0).max(32767).nullable().optional(),
+  isPublished: z.boolean().optional(),
+});
+
+export const updateStatSchema = z.object({
+  label: z.string().trim().min(1).max(60).optional(),
+  manualValue: z.coerce.number().int().min(0).optional(),
+  suffix: z.string().trim().max(8).optional(),
+  backgroundImageUrl: z.string().trim().url().optional(),
+  mode: z.enum(['MANUAL', 'AUTO_COMPUTED']).optional(),
+  computedSource: z.enum(['PARTICIPANTS', 'MATCHES', 'ORGANIZATIONS']).nullable().optional(),
+  sortOrder: z.coerce.number().int().min(0).max(32767).optional(),
+  isPublished: z.boolean().optional(),
+});
+
+export const createAnnouncementSchema = z.object({
+  title: z.string().trim().min(1).max(140),
+  body: z.string().trim().min(1),
+  severity: z.enum(['INFO', 'WARNING', 'URGENT']).default('INFO'),
+  targetAudience: z.enum(['ALL', 'CAPTAINS', 'PUBLIC']).default('ALL'),
+  isPinned: z.boolean().default(false),
+  publishedAt: isoDatetimeSchema.nullable().optional(),
+  expiresAt: isoDatetimeSchema.nullable().optional(),
+});
+
+export const updateAnnouncementSchema = createAnnouncementSchema.partial();
+
+export const updateUserRoleSchema = z.object({
+  role: z.enum(USER_ROLES),
+});
+
+export const auditLogsQuerySchema = z.object({
+  actorId: z.string().uuid().optional(),
+  entityType: z.string().trim().min(1).max(40).optional(),
+  action: z.string().trim().min(1).max(60).optional(),
+  page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(PAGINATION_DEFAULTS.MAX_LIMIT)
+    .default(PAGINATION_DEFAULTS.LIMIT),
+});
+
+export type UpdateEventConfigBody = z.infer<typeof updateEventConfigSchema>;
+export type CreateWinnerBody = z.infer<typeof createWinnerSchema>;
+export type UpdateWinnerBody = z.infer<typeof updateWinnerSchema>;
+export type CreatePartnerBody = z.infer<typeof createPartnerSchema>;
+export type UpdatePartnerBody = z.infer<typeof updatePartnerSchema>;
+export type PresignMediaBody = z.infer<typeof presignMediaSchema>;
+export type CreateMediaMetadataBody = z.infer<typeof createMediaMetadataSchema>;
+export type CreateMediaBody = z.infer<typeof createMediaSchema>;
+export type UpdateMediaBody = z.infer<typeof updateMediaSchema>;
+export type UpdateStatBody = z.infer<typeof updateStatSchema>;
+export type CreateAnnouncementBody = z.infer<typeof createAnnouncementSchema>;
+export type UpdateAnnouncementBody = z.infer<typeof updateAnnouncementSchema>;
+export type UpdateUserRoleBody = z.infer<typeof updateUserRoleSchema>;
+export type AuditLogsQuery = z.infer<typeof auditLogsQuerySchema>;
