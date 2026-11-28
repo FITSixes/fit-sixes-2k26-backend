@@ -4,6 +4,10 @@ import { Resend } from 'resend';
 import { env } from '../config/env.js';
 import { EmailVerificationEmail } from '../emails/email-verification.js';
 import { PasswordResetEmail } from '../emails/password-reset.js';
+import { TeamApprovedEmail } from '../emails/team-approved.js';
+import { TeamChangesRequestedEmail } from '../emails/team-changes-requested.js';
+import { TeamRejectedEmail } from '../emails/team-rejected.js';
+import { TeamSubmittedEmail } from '../emails/team-submitted.js';
 
 export interface SendEmailInput {
   to: string;
@@ -78,6 +82,28 @@ export async function sendEmail(input: SendEmailInput): Promise<EmailSendResult>
   }
 }
 
+function resolveFrontendUrl(path: string): string {
+  return `${env.FRONTEND_URL.replace(/\/$/, '')}${path}`;
+}
+
+async function renderAndSendTemplate(
+  to: string,
+  subject: string,
+  element: Parameters<typeof render>[0],
+): Promise<EmailSendResult> {
+  const [html, text] = await Promise.all([
+    render(element),
+    render(element, { plainText: true }),
+  ]);
+
+  return sendEmail({
+    to,
+    subject,
+    html,
+    text,
+  });
+}
+
 /**
  * Renders and sends the email verification message containing the 24-hour verification URL.
  */
@@ -86,24 +112,18 @@ export async function sendVerificationEmail(params: {
   fullName: string;
   rawToken: string;
 }): Promise<EmailSendResult> {
-  const verificationUrl = `${env.FRONTEND_URL.replace(/\/$/, '')}/verify-email?token=${encodeURIComponent(params.rawToken)}`;
-  const element = createElement(EmailVerificationEmail, {
-    fullName: params.fullName,
-    verificationUrl,
-    expiresInHours: 24,
-  });
-
-  const [html, text] = await Promise.all([
-    render(element),
-    render(element, { plainText: true }),
-  ]);
-
-  return sendEmail({
-    to: params.to,
-    subject: 'Verify your email for FIT Sixes 2K26',
-    html,
-    text,
-  });
+  const verificationUrl = resolveFrontendUrl(
+    `/verify-email?token=${encodeURIComponent(params.rawToken)}`,
+  );
+  return renderAndSendTemplate(
+    params.to,
+    'Verify your email for FIT Sixes 2K26',
+    createElement(EmailVerificationEmail, {
+      fullName: params.fullName,
+      verificationUrl,
+      expiresInHours: 24,
+    }),
+  );
 }
 
 /**
@@ -114,22 +134,127 @@ export async function sendPasswordResetEmail(params: {
   fullName: string;
   rawToken: string;
 }): Promise<EmailSendResult> {
-  const resetUrl = `${env.FRONTEND_URL.replace(/\/$/, '')}/reset-password?token=${encodeURIComponent(params.rawToken)}`;
-  const element = createElement(PasswordResetEmail, {
-    fullName: params.fullName,
-    resetUrl,
-    expiresInHours: 1,
-  });
+  const resetUrl = resolveFrontendUrl(
+    `/reset-password?token=${encodeURIComponent(params.rawToken)}`,
+  );
+  return renderAndSendTemplate(
+    params.to,
+    'Reset your FIT Sixes 2K26 password',
+    createElement(PasswordResetEmail, {
+      fullName: params.fullName,
+      resetUrl,
+      expiresInHours: 1,
+    }),
+  );
+}
 
-  const [html, text] = await Promise.all([
-    render(element),
-    render(element, { plainText: true }),
-  ]);
+export interface TeamSubmittedEmailParams {
+  to: string;
+  captainName: string;
+  teamName: string;
+  division: string;
+  dashboardUrl?: string;
+}
 
-  return sendEmail({
-    to: params.to,
-    subject: 'Reset your FIT Sixes 2K26 password',
-    html,
-    text,
-  });
+/**
+ * Renders and sends the team registration submission confirmation to the team captain.
+ */
+export async function sendTeamSubmittedEmail(
+  params: TeamSubmittedEmailParams,
+): Promise<EmailSendResult> {
+  const dashboardUrl = params.dashboardUrl ?? resolveFrontendUrl('/dashboard');
+  return renderAndSendTemplate(
+    params.to,
+    `Registration submitted for ${params.teamName} — FIT Sixes 2K26`,
+    createElement(TeamSubmittedEmail, {
+      captainName: params.captainName,
+      teamName: params.teamName,
+      division: params.division,
+      dashboardUrl,
+    }),
+  );
+}
+
+export interface TeamApprovedEmailParams {
+  to: string;
+  captainName: string;
+  teamName: string;
+  division: string;
+  registrationCode: string;
+  dashboardUrl?: string;
+}
+
+/**
+ * Renders and sends the team approval notification containing the official registration code.
+ */
+export async function sendTeamApprovedEmail(
+  params: TeamApprovedEmailParams,
+): Promise<EmailSendResult> {
+  const dashboardUrl = params.dashboardUrl ?? resolveFrontendUrl('/dashboard');
+  return renderAndSendTemplate(
+    params.to,
+    `${params.teamName} is approved for FIT Sixes 2K26 (${params.registrationCode})`,
+    createElement(TeamApprovedEmail, {
+      captainName: params.captainName,
+      teamName: params.teamName,
+      division: params.division,
+      registrationCode: params.registrationCode,
+      dashboardUrl,
+    }),
+  );
+}
+
+export interface TeamChangesRequestedEmailParams {
+  to: string;
+  captainName: string;
+  teamName: string;
+  division?: string;
+  notes: string;
+  dashboardUrl?: string;
+}
+
+/**
+ * Renders and sends reviewer feedback when changes are requested before team approval.
+ */
+export async function sendTeamChangesRequestedEmail(
+  params: TeamChangesRequestedEmailParams,
+): Promise<EmailSendResult> {
+  const dashboardUrl = params.dashboardUrl ?? resolveFrontendUrl('/dashboard');
+  return renderAndSendTemplate(
+    params.to,
+    `Changes requested for ${params.teamName} — FIT Sixes 2K26`,
+    createElement(TeamChangesRequestedEmail, {
+      captainName: params.captainName,
+      teamName: params.teamName,
+      division: params.division,
+      notes: params.notes,
+      dashboardUrl,
+    }),
+  );
+}
+
+export interface TeamRejectedEmailParams {
+  to: string;
+  captainName: string;
+  teamName: string;
+  division: string;
+  notes: string;
+}
+
+/**
+ * Renders and sends the team rejection notice along with reviewer notes.
+ */
+export async function sendTeamRejectedEmail(
+  params: TeamRejectedEmailParams,
+): Promise<EmailSendResult> {
+  return renderAndSendTemplate(
+    params.to,
+    `Registration update for ${params.teamName} — FIT Sixes 2K26`,
+    createElement(TeamRejectedEmail, {
+      captainName: params.captainName,
+      teamName: params.teamName,
+      division: params.division,
+      notes: params.notes,
+    }),
+  );
 }
