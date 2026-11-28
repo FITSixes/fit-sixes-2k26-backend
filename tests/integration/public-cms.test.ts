@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   announcements,
   eventConfigs,
@@ -46,8 +48,56 @@ function getRowsForTable(table: unknown): unknown[] {
   return [];
 }
 
+const dialect = new PgDialect();
+
+function filterAnnouncementsByWhere(rows: Announcement[], whereCondition?: SQL): Announcement[] {
+  if (!whereCondition) {
+    return rows;
+  }
+
+  const { sql: querySql, params } = dialect.sqlToQuery(whereCondition);
+  const nowParam = params[0] instanceof Date ? params[0] : new Date();
+
+  const eqMatch = querySql.match(/"target_audience"\s*=\s*\$(\d+)/i);
+  const inMatch = querySql.match(/"target_audience"\s+in\s*\(([^)]+)\)/i);
+
+  let allowedAudiences: unknown[] | null = null;
+  if (eqMatch?.[1]) {
+    allowedAudiences = [params[Number(eqMatch[1]) - 1]];
+  } else if (inMatch?.[1]) {
+    allowedAudiences = [...inMatch[1].matchAll(/\$(\d+)/g)].map(
+      (match) => params[Number(match[1]) - 1],
+    );
+  }
+
+  return rows
+    .filter((row) => {
+      if (!row.publishedAt || row.publishedAt.getTime() > nowParam.getTime()) {
+        return false;
+      }
+      if (row.expiresAt && row.expiresAt.getTime() <= nowParam.getTime()) {
+        return false;
+      }
+      if (allowedAudiences && !allowedAudiences.includes(row.targetAudience)) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.isPinned !== b.isPinned) {
+        return a.isPinned ? -1 : 1;
+      }
+      const pubDiff = (b.publishedAt?.getTime() ?? 0) - (a.publishedAt?.getTime() ?? 0);
+      if (pubDiff !== 0) {
+        return pubDiff;
+      }
+      return b.createdAt.getTime() - a.createdAt.getTime();
+    });
+}
+
 function createQueryChain(isCount: boolean) {
   let targetTable: unknown;
+  let whereCondition: SQL | undefined;
   let limitValue: number | undefined;
   let offsetValue: number | undefined;
 
@@ -59,7 +109,11 @@ function createQueryChain(isCount: boolean) {
       offset: offsetValue,
     });
 
-    const rows = getRowsForTable(targetTable);
+    const rawRows = getRowsForTable(targetTable);
+    const rows =
+      targetTable === announcements
+        ? filterAnnouncementsByWhere(rawRows as Announcement[], whereCondition)
+        : rawRows;
 
     if (isCount) {
       const total =
@@ -79,7 +133,8 @@ function createQueryChain(isCount: boolean) {
       targetTable = table;
       return chain;
     },
-    where(_condition: unknown) {
+    where(condition: unknown) {
+      whereCondition = condition as SQL | undefined;
       return chain;
     },
     orderBy(..._columns: unknown[]) {
@@ -381,11 +436,31 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
       });
       expect(body.data.eventConfig.updatedBy).toBeUndefined();
 
-      // Stats: AUTO_COMPUTED gracefully falls back to manualValue in Phase 1
+      // Stats: AUTO_COMPUTED gracefully falls back to manualValue in Phase 1, with bg alias
       expect(body.data.stats).toEqual([
-        expect.objectContaining({ key: 'undergraduates', value: 1000, mode: 'MANUAL' }),
-        expect.objectContaining({ key: 'matches', value: 50, mode: 'AUTO_COMPUTED' }),
+        expect.objectContaining({
+          key: 'undergraduates',
+          value: 1000,
+          mode: 'MANUAL',
+          backgroundImageUrl: '/images/stat-undergraduates.webp',
+          bg: '/images/stat-undergraduates.webp',
+        }),
+        expect.objectContaining({
+          key: 'matches',
+          value: 50,
+          mode: 'AUTO_COMPUTED',
+          backgroundImageUrl: '/images/stat-matches.webp',
+          bg: '/images/stat-matches.webp',
+        }),
       ]);
+
+      // Winners include img & team aliases alongside imageUrl & teamName
+      expect(body.data.winners[0]).toMatchObject({
+        teamName: 'Revocare Solutions',
+        team: 'Revocare Solutions',
+        imageUrl: '/images/winner-2024-men.webp',
+        img: '/images/winner-2024-men.webp',
+      });
 
       // 3-column gallery & ringOrder-sorted ringPhotos
       expect(body.data.gallery).toHaveLength(3);
@@ -397,9 +472,15 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
         '33333333-3333-4333-8333-333333333331',
       ]);
 
-      // Partners filtered to eventConfig.partnerDisplayYear (2025)
+      // Partners filtered to eventConfig.partnerDisplayYear (2025) with logo & dark aliases
       expect(body.data.partners).toHaveLength(1);
-      expect(body.data.partners[0].name).toBe('Cloud Solutions International');
+      expect(body.data.partners[0]).toMatchObject({
+        name: 'Cloud Solutions International',
+        logoUrl: '/images/partner-1.webp',
+        logo: '/images/partner-1.webp',
+        darkBackground: false,
+        dark: false,
+      });
 
       // Announcements exclude createdBy
       expect(body.data.announcements).toHaveLength(1);
@@ -498,7 +579,12 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
 
       const body = response.json();
       expect(body.data).toHaveLength(1);
-      expect(body.data[0].teamName).toBe('DirectFN');
+      expect(body.data[0]).toMatchObject({
+        teamName: 'DirectFN',
+        team: 'DirectFN',
+        imageUrl: '/images/winner-2023-men.webp',
+        img: '/images/winner-2023-men.webp',
+      });
       expect(body.pagination).toEqual({
         page: 2,
         limit: 2,
@@ -548,6 +634,13 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
 
       expect(response.statusCode).toBe(200);
       expect(queryLog.map((q) => q.table)).toEqual([partners]);
+      const body = response.json();
+      expect(body.data[1]).toMatchObject({
+        logoUrl: '/images/partner-legacy.webp',
+        logo: '/images/partner-legacy.webp',
+        darkBackground: true,
+        dark: true,
+      });
     });
   });
 
@@ -617,6 +710,77 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
         targetAudience: 'PUBLIC',
         isPinned: true,
       });
+    });
+
+    it('filters strictly to PUBLIC when ?audience=PUBLIC and returns PUBLIC + ALL when omitted or ?audience=ALL', async () => {
+      const now = Date.now();
+      mockState.announcements.push(
+        {
+          id: '66666666-6666-4666-8666-666666666662',
+          title: 'General Notice',
+          body: 'Visible to everyone',
+          severity: 'WARNING',
+          targetAudience: 'ALL',
+          isPinned: false,
+          publishedAt: new Date(now - 1800 * 1000),
+          expiresAt: null,
+          createdBy: '99999999-9999-4999-8999-999999999999',
+          createdAt: new Date('2026-11-01T11:00:00.000Z'),
+        },
+        {
+          id: '66666666-6666-4666-8666-666666666663',
+          title: 'Captains Briefing',
+          body: 'Captains only notice',
+          severity: 'URGENT',
+          targetAudience: 'CAPTAINS',
+          isPinned: true,
+          publishedAt: new Date(now - 1800 * 1000),
+          expiresAt: null,
+          createdBy: '99999999-9999-4999-8999-999999999999',
+          createdAt: new Date('2026-11-01T12:00:00.000Z'),
+        },
+        {
+          id: '66666666-6666-4666-8666-666666666664',
+          title: 'Expired Public Notice',
+          body: 'Should not appear',
+          severity: 'INFO',
+          targetAudience: 'PUBLIC',
+          isPinned: false,
+          publishedAt: new Date(now - 7200 * 1000),
+          expiresAt: new Date(now - 1000),
+          createdBy: '99999999-9999-4999-8999-999999999999',
+          createdAt: new Date('2026-11-01T09:00:00.000Z'),
+        },
+      );
+
+      const publicOnlyRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/public/announcements?audience=PUBLIC',
+      });
+      expect(publicOnlyRes.statusCode).toBe(200);
+      expect(publicOnlyRes.json().data.map((a: { id: string }) => a.id)).toEqual([
+        '66666666-6666-4666-8666-666666666661',
+      ]);
+
+      const allRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/public/announcements?audience=ALL',
+      });
+      expect(allRes.statusCode).toBe(200);
+      expect(allRes.json().data.map((a: { id: string }) => a.id)).toEqual([
+        '66666666-6666-4666-8666-666666666661',
+        '66666666-6666-4666-8666-666666666662',
+      ]);
+
+      const omittedRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/public/announcements',
+      });
+      expect(omittedRes.statusCode).toBe(200);
+      expect(omittedRes.json().data.map((a: { id: string }) => a.id)).toEqual([
+        '66666666-6666-4666-8666-666666666661',
+        '66666666-6666-4666-8666-666666666662',
+      ]);
     });
 
     it('rejects CAPTAINS audience on public announcements endpoint with 400', async () => {

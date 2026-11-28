@@ -10,10 +10,12 @@ import {
   createTeamHandler,
   getTeamByIdHandler,
   listMyTeamsHandler,
+  listTeamAnnouncementsHandler,
   presignSlipHandler,
   replaceSquadHandler,
   submitTeamHandler,
   updateTeamHandler,
+  withdrawTeamHandler,
 } from './teams.controller.js';
 import {
   createTeamSchema,
@@ -60,6 +62,7 @@ const captainOrAdminTeamRoutes: FastifyPluginAsync = async (app) => {
   typedApp.addHook('onRequest', authorize('CAPTAIN', 'ADMIN'));
 
   typedApp.get('/my', listMyTeamsHandler);
+  typedApp.get('/announcements', listTeamAnnouncementsHandler);
 
   typedApp.post(
     '/',
@@ -114,6 +117,16 @@ const captainOrAdminTeamRoutes: FastifyPluginAsync = async (app) => {
       config: SLIP_UPLOAD_RATE_LIMIT,
     },
     attachSlipHandler,
+  );
+
+  typedApp.post(
+    '/:teamId/withdraw',
+    {
+      schema: {
+        params: teamIdParamsSchema,
+      },
+    },
+    withdrawTeamHandler,
   );
 
   await typedApp.register(verifiedTeamSubmitRoutes);

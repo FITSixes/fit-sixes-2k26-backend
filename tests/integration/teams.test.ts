@@ -5,12 +5,14 @@ import type { SQL } from 'drizzle-orm';
 import sharp from 'sharp';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  announcements,
   auditLogs,
   eventConfigs,
   paymentSlips,
   players,
   teams,
   users,
+  type Announcement,
   type AuditLog,
   type DivisionsConfig,
   type EventConfig,
@@ -23,6 +25,7 @@ import type * as storageServiceModule from '../../src/services/storage.service.j
 import { createBearerAuthHeader } from '../helpers/auth.js';
 
 interface TeamsStore {
+  announcements: Announcement[];
   users: User[];
   eventConfigs: EventConfig[];
   teams: Team[];
@@ -102,6 +105,11 @@ const SNAKE_TO_CAMEL: Record<string, string> = {
   before_state: 'beforeState',
   after_state: 'afterState',
   ip_address: 'ipAddress',
+  target_audience: 'targetAudience',
+  is_pinned: 'isPinned',
+  published_at: 'publishedAt',
+  expires_at: 'expiresAt',
+  created_by: 'createdBy',
 };
 
 const dialect = new PgDialect();
@@ -125,24 +133,119 @@ function stripOuterParens(expr: string): string {
   return trimmed;
 }
 
-function splitTopLevelAnd(sqlText: string): string[] {
+function splitTopLevelKeyword(sqlText: string, keyword: 'and' | 'or'): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
   const lower = sqlText.toLowerCase();
+  const token = ` ${keyword} `;
 
   for (let i = 0; i < sqlText.length; i++) {
     const ch = sqlText[i];
     if (ch === '(') depth++;
     else if (ch === ')') depth--;
-    else if (depth === 0 && lower.startsWith(' and ', i)) {
+    else if (depth === 0 && lower.startsWith(token, i)) {
       parts.push(sqlText.slice(start, i));
-      i += 4;
+      i += token.length - 1;
       start = i + 1;
     }
   }
   parts.push(sqlText.slice(start));
   return parts.map(stripOuterParens).filter(Boolean);
+}
+
+function toComparableValue(value: unknown): number | string | null {
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+  if (typeof value === 'number') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value)) {
+      const parsed = Date.parse(value);
+      if (!Number.isNaN(parsed)) {
+        return parsed;
+      }
+    }
+    return value;
+  }
+  return null;
+}
+
+function matchesClause(
+  row: Record<string, unknown>,
+  clause: string,
+  params: unknown[],
+  isJoined: boolean,
+): boolean {
+  const orParts = splitTopLevelKeyword(clause, 'or');
+  if (orParts.length > 1) {
+    return orParts.some((part) => matchesClause(row, part, params, isJoined));
+  }
+
+  const andParts = splitTopLevelKeyword(clause, 'and');
+  if (andParts.length > 1) {
+    return andParts.every((part) => matchesClause(row, part, params, isJoined));
+  }
+
+  const isNotNullMatch = clause.match(/^(.+?)\s+is\s+not\s+null$/i);
+  if (isNotNullMatch?.[1]) {
+    const ref = resolveColRef(isNotNullMatch[1]);
+    const val = readColumnValue(row, ref, isJoined);
+    return val !== null && val !== undefined;
+  }
+
+  const isNullMatch = clause.match(/^(.+?)\s+is\s+null$/i);
+  if (isNullMatch?.[1]) {
+    const ref = resolveColRef(isNullMatch[1]);
+    const val = readColumnValue(row, ref, isJoined);
+    return val === null || val === undefined;
+  }
+
+  const inMatch = clause.match(/^(.+?)\s+in\s*\((.+)\)$/i);
+  if (inMatch?.[1] && inMatch[2]) {
+    const ref = resolveColRef(inMatch[1]);
+    const val = readColumnValue(row, ref, isJoined);
+    const placeholders = [...inMatch[2].matchAll(/\$(\d+)/g)].map(
+      (m) => params[Number(m[1]) - 1],
+    );
+    return placeholders.includes(val);
+  }
+
+  const neMatch = clause.match(/^(.+?)\s*(?:<>|!=)\s*\$(\d+)$/);
+  if (neMatch?.[1] && neMatch[2]) {
+    const ref = resolveColRef(neMatch[1]);
+    const expected = params[Number(neMatch[2]) - 1];
+    const val = readColumnValue(row, ref, isJoined);
+    return val !== expected;
+  }
+
+  const lteMatch = clause.match(/^(.+?)\s*<=\s*\$(\d+)$/);
+  if (lteMatch?.[1] && lteMatch[2]) {
+    const ref = resolveColRef(lteMatch[1]);
+    const expected = toComparableValue(params[Number(lteMatch[2]) - 1]);
+    const val = toComparableValue(readColumnValue(row, ref, isJoined));
+    return val !== null && expected !== null && val <= expected;
+  }
+
+  const gtMatch = clause.match(/^(.+?)\s*>\s*\$(\d+)$/);
+  if (gtMatch?.[1] && gtMatch[2]) {
+    const ref = resolveColRef(gtMatch[1]);
+    const expected = toComparableValue(params[Number(gtMatch[2]) - 1]);
+    const val = toComparableValue(readColumnValue(row, ref, isJoined));
+    return val !== null && expected !== null && val > expected;
+  }
+
+  const eqMatch = clause.match(/^(.+?)\s*=\s*\$(\d+)$/);
+  if (eqMatch?.[1] && eqMatch[2]) {
+    const ref = resolveColRef(eqMatch[1]);
+    const expected = params[Number(eqMatch[2]) - 1];
+    const val = readColumnValue(row, ref, isJoined);
+    return val === expected;
+  }
+
+  return true;
 }
 
 function resolveColRef(lhs: string): { table?: string; key: string; isLower: boolean } {
@@ -187,48 +290,7 @@ function matchesWhere(
 ): boolean {
   if (!whereSql) return true;
   const { sql: querySql, params } = dialect.sqlToQuery(whereSql);
-  const clauses = splitTopLevelAnd(stripOuterParens(querySql));
-
-  for (const clause of clauses) {
-    const isNullMatch = clause.match(/^(.+?)\s+is\s+null$/i);
-    if (isNullMatch?.[1]) {
-      const ref = resolveColRef(isNullMatch[1]);
-      const val = readColumnValue(row, ref, isJoined);
-      if (val !== null && val !== undefined) return false;
-      continue;
-    }
-
-    const inMatch = clause.match(/^(.+?)\s+in\s*\((.+)\)$/i);
-    if (inMatch?.[1] && inMatch[2]) {
-      const ref = resolveColRef(inMatch[1]);
-      const val = readColumnValue(row, ref, isJoined);
-      const placeholders = [...inMatch[2].matchAll(/\$(\d+)/g)].map(
-        (m) => params[Number(m[1]) - 1],
-      );
-      if (!placeholders.includes(val)) return false;
-      continue;
-    }
-
-    const neMatch = clause.match(/^(.+?)\s*(?:<>|!=)\s*\$(\d+)$/);
-    if (neMatch?.[1] && neMatch[2]) {
-      const ref = resolveColRef(neMatch[1]);
-      const expected = params[Number(neMatch[2]) - 1];
-      const val = readColumnValue(row, ref, isJoined);
-      if (val === expected) return false;
-      continue;
-    }
-
-    const eqMatch = clause.match(/^(.+?)\s*=\s*\$(\d+)$/);
-    if (eqMatch?.[1] && eqMatch[2]) {
-      const ref = resolveColRef(eqMatch[1]);
-      const expected = params[Number(eqMatch[2]) - 1];
-      const val = readColumnValue(row, ref, isJoined);
-      if (val !== expected) return false;
-      continue;
-    }
-  }
-
-  return true;
+  return matchesClause(row, stripOuterParens(querySql), params, isJoined);
 }
 
 function pickFields(
@@ -434,6 +496,7 @@ function createInitialStore(): TeamsStore {
     players: [],
     paymentSlips: [],
     auditLogs: [],
+    announcements: [],
   };
 }
 
@@ -447,6 +510,7 @@ const mockSendTeamSubmittedEmail = vi.fn(async () => ({
 }));
 
 function getTableRows(table: unknown): Record<string, unknown>[] {
+  if (table === announcements) return mockStore.announcements as unknown as Record<string, unknown>[];
   if (table === users) return mockStore.users as unknown as Record<string, unknown>[];
   if (table === eventConfigs) return mockStore.eventConfigs as unknown as Record<string, unknown>[];
   if (table === teams) return mockStore.teams as unknown as Record<string, unknown>[];
@@ -457,6 +521,7 @@ function getTableRows(table: unknown): Record<string, unknown>[] {
 }
 
 function getTableName(table: unknown): string {
+  if (table === announcements) return 'announcements';
   if (table === teams) return 'teams';
   if (table === players) return 'players';
   if (table === paymentSlips) return 'payment_slips';
@@ -496,6 +561,19 @@ function createDbExecutor() {
           }
 
           const rows = getTableRows(table).filter((r) => matchesWhere(r, whereClause));
+          if (table === announcements) {
+            rows.sort((a, b) => {
+              const pinnedA = Boolean(a.isPinned);
+              const pinnedB = Boolean(b.isPinned);
+              if (pinnedA !== pinnedB) return pinnedA ? -1 : 1;
+              const pubA = a.publishedAt instanceof Date ? a.publishedAt.getTime() : 0;
+              const pubB = b.publishedAt instanceof Date ? b.publishedAt.getTime() : 0;
+              if (pubA !== pubB) return pubB - pubA;
+              const creA = a.createdAt instanceof Date ? a.createdAt.getTime() : 0;
+              const creB = b.createdAt instanceof Date ? b.createdAt.getTime() : 0;
+              return creB - creA;
+            });
+          }
           if (isCountQuery) {
             return [{ count: rows.length }];
           }
@@ -663,6 +741,7 @@ vi.mock('../../src/db/index.js', () => {
 
   async function withTransaction<T>(fn: (tx: ReturnType<typeof createDbExecutor>) => Promise<T>): Promise<T> {
     const snapshot: TeamsStore = {
+      announcements: mockStore.announcements.map((r) => ({ ...r })),
       users: mockStore.users.map((r) => ({ ...r })),
       eventConfigs: mockStore.eventConfigs.map((r) => ({ ...r })),
       teams: mockStore.teams.map((r) => ({ ...r })),
@@ -674,6 +753,7 @@ vi.mock('../../src/db/index.js', () => {
     try {
       return await fn(createDbExecutor());
     } catch (error) {
+      mockStore.announcements = snapshot.announcements;
       mockStore.users = snapshot.users;
       mockStore.eventConfigs = snapshot.eventConfigs;
       mockStore.teams = snapshot.teams;
@@ -793,21 +873,25 @@ async function createSampleJpegBuffer(): Promise<Buffer> {
     .toBuffer();
 }
 
+const { buildApp } = await import('../../src/app.js');
+
 describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-slips/*)', () => {
   let app: FastifyInstance;
 
   beforeAll(async () => {
-    const { buildApp } = await import('../../src/app.js');
     app = await buildApp();
     await app.ready();
-  });
+  }, 20_000);
 
   afterAll(async () => {
-    await app.close();
+    if (app) {
+      await app.close();
+    }
   });
 
   beforeEach(() => {
     const fresh = createInitialStore();
+    mockStore.announcements = fresh.announcements;
     mockStore.users = fresh.users;
     mockStore.eventConfigs = fresh.eventConfigs;
     mockStore.teams = fresh.teams;
@@ -1411,5 +1495,234 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     });
     expect(eleventhRes.statusCode).toBe(429);
     expect(eleventhRes.json().error.code).toBe('RATE_LIMIT_EXCEEDED');
+  });
+
+  it('returns active CAPTAINS and ALL announcements on GET /api/v1/teams/announcements ordered by pin and recency', async () => {
+    const cap1Auth = await createBearerAuthHeader({ userId: CAPTAIN_1_ID, role: 'CAPTAIN' });
+    const adminAuth = await createBearerAuthHeader({ userId: ADMIN_ID, role: 'ADMIN' });
+    const scorerAuth = await createBearerAuthHeader({ userId: SCORER_ID, role: 'SCORER' });
+    const reviewerAuth = await createBearerAuthHeader({ userId: REVIEWER_ID, role: 'REVIEWER' });
+
+    const now = Date.now();
+    mockStore.announcements.push(
+      {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+        title: 'Captain Briefing',
+        body: 'Report 30 minutes early',
+        severity: 'URGENT',
+        targetAudience: 'CAPTAINS',
+        isPinned: false,
+        publishedAt: new Date(now - 1000 * 60),
+        expiresAt: new Date(now + 1000 * 3600),
+        createdBy: ADMIN_ID,
+        createdAt: new Date(now - 1000 * 60),
+      },
+      {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+        title: 'All Participants Notice',
+        body: 'Water stations at pavilion',
+        severity: 'INFO',
+        targetAudience: 'ALL',
+        isPinned: true,
+        publishedAt: new Date(now - 1000 * 120),
+        expiresAt: null,
+        createdBy: ADMIN_ID,
+        createdAt: new Date(now - 1000 * 120),
+      },
+      {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
+        title: 'Public Only Notice',
+        body: 'Spectator entry details',
+        severity: 'INFO',
+        targetAudience: 'PUBLIC',
+        isPinned: true,
+        publishedAt: new Date(now - 1000 * 30),
+        expiresAt: null,
+        createdBy: ADMIN_ID,
+        createdAt: new Date(now - 1000 * 30),
+      },
+      {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4',
+        title: 'Expired Captain Notice',
+        body: 'Old deadline',
+        severity: 'WARNING',
+        targetAudience: 'CAPTAINS',
+        isPinned: true,
+        publishedAt: new Date(now - 1000 * 7200),
+        expiresAt: new Date(now - 1000 * 60),
+        createdBy: ADMIN_ID,
+        createdAt: new Date(now - 1000 * 7200),
+      },
+      {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5',
+        title: 'Unpublished Draft Notice',
+        body: 'Not ready yet',
+        severity: 'INFO',
+        targetAudience: 'CAPTAINS',
+        isPinned: false,
+        publishedAt: null,
+        expiresAt: null,
+        createdBy: ADMIN_ID,
+        createdAt: new Date(now - 1000 * 10),
+      },
+    );
+
+    const unauthRes = await app.inject({ method: 'GET', url: '/api/v1/teams/announcements' });
+    expect(unauthRes.statusCode).toBe(401);
+
+    const scorerRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/teams/announcements',
+      headers: { authorization: scorerAuth.authorization },
+    });
+    expect(scorerRes.statusCode).toBe(403);
+
+    const reviewerRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/teams/announcements',
+      headers: { authorization: reviewerAuth.authorization },
+    });
+    expect(reviewerRes.statusCode).toBe(403);
+
+    const capRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/teams/announcements',
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(capRes.statusCode).toBe(200);
+    expect(capRes.headers['cache-control']).toBe('no-store');
+    expect(capRes.json().data.map((a: { id: string }) => a.id)).toEqual([
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+    ]);
+    expect(capRes.json().data[0].createdBy).toBeUndefined();
+
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/teams/announcements',
+      headers: { authorization: adminAuth.authorization },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    expect(adminRes.json().data).toHaveLength(2);
+  });
+
+  it('supports POST /api/v1/teams/:teamId/withdraw for valid states, enforces 403 non-owner and 409 INVALID_TEAM_STATE, and writes TEAM_WITHDRAWN audit log', async () => {
+    const cap1Auth = await createBearerAuthHeader({ userId: CAPTAIN_1_ID, role: 'CAPTAIN' });
+    const cap2Auth = await createBearerAuthHeader({ userId: CAPTAIN_2_ID, role: 'CAPTAIN' });
+    const adminAuth = await createBearerAuthHeader({ userId: ADMIN_ID, role: 'ADMIN' });
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap1Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Withdraw XI',
+        organizationName: 'Acme Tech',
+        captainName: 'Captain One',
+        captainEmail: 'captain1@acme.lk',
+        captainPhone: '+94771111111',
+      },
+    });
+    const teamId = createRes.json().data.id as string;
+
+    // Non-owner captain -> 403 FORBIDDEN
+    const nonOwnerRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/withdraw`,
+      headers: { authorization: cap2Auth.authorization },
+    });
+    expect(nonOwnerRes.statusCode).toBe(403);
+    expect(nonOwnerRes.json().error.code).toBe('FORBIDDEN');
+
+    // Non-existent team -> 404 TEAM_NOT_FOUND
+    const missingRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams/00000000-0000-4000-8000-000000000000/withdraw',
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(missingRes.statusCode).toBe(404);
+    expect(missingRes.json().error.code).toBe('TEAM_NOT_FOUND');
+
+    // Owner cannot withdraw APPROVED or REJECTED team -> 409 INVALID_TEAM_STATE
+    mockStore.teams.find((t) => t.id === teamId)!.status = 'APPROVED';
+    const approvedOwnerRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/withdraw`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(approvedOwnerRes.statusCode).toBe(409);
+    expect(approvedOwnerRes.json().error.code).toBe('INVALID_TEAM_STATE');
+
+    mockStore.teams.find((t) => t.id === teamId)!.status = 'REJECTED';
+    const rejectedOwnerRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/withdraw`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(rejectedOwnerRes.statusCode).toBe(409);
+    expect(rejectedOwnerRes.json().error.code).toBe('INVALID_TEAM_STATE');
+
+    // Owner CAN withdraw from PENDING_VERIFICATION, WAITLISTED, CHANGES_REQUESTED, DRAFT
+    mockStore.teams.find((t) => t.id === teamId)!.status = 'PENDING_VERIFICATION';
+    const withdrawRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/withdraw`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(withdrawRes.statusCode).toBe(200);
+    expect(withdrawRes.headers['cache-control']).toBe('no-store');
+    expect(withdrawRes.json().data.status).toBe('WITHDRAWN');
+
+    const withdrawAudit = mockStore.auditLogs.find(
+      (a) => a.action === 'TEAM_WITHDRAWN' && a.entityId === teamId,
+    );
+    expect(withdrawAudit).toBeDefined();
+    expect(withdrawAudit?.beforeState).toEqual({ status: 'PENDING_VERIFICATION' });
+    expect(withdrawAudit?.afterState).toEqual({ status: 'WITHDRAWN' });
+
+    // Already WITHDRAWN -> 409 INVALID_TEAM_STATE (even for ADMIN)
+    const doubleWithdrawOwner = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/withdraw`,
+      headers: { authorization: cap1Auth.authorization },
+    });
+    expect(doubleWithdrawOwner.statusCode).toBe(409);
+    expect(doubleWithdrawOwner.json().error.code).toBe('INVALID_TEAM_STATE');
+
+    const doubleWithdrawAdmin = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${teamId}/withdraw`,
+      headers: { authorization: adminAuth.authorization },
+    });
+    expect(doubleWithdrawAdmin.statusCode).toBe(409);
+    expect(doubleWithdrawAdmin.json().error.code).toBe('INVALID_TEAM_STATE');
+
+    // Withdrawn team frees its name in the same (editionYear, division)
+    const reuseNameRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/teams',
+      headers: { authorization: cap2Auth.authorization },
+      payload: {
+        division: 'MENS_INDUSTRY',
+        teamName: 'Withdraw XI',
+        organizationName: 'Beta Corp',
+        captainName: 'Captain Two',
+        captainEmail: 'captain2@beta.lk',
+        captainPhone: '+94772222222',
+      },
+    });
+    expect(reuseNameRes.statusCode).toBe(201);
+    const secondTeamId = reuseNameRes.json().data.id as string;
+
+    // ADMIN CAN withdraw an APPROVED team
+    mockStore.teams.find((t) => t.id === secondTeamId)!.status = 'APPROVED';
+    const adminWithdrawApproved = await app.inject({
+      method: 'POST',
+      url: `/api/v1/teams/${secondTeamId}/withdraw`,
+      headers: { authorization: adminAuth.authorization },
+    });
+    expect(adminWithdrawApproved.statusCode).toBe(200);
+    expect(adminWithdrawApproved.json().data.status).toBe('WITHDRAWN');
   });
 });

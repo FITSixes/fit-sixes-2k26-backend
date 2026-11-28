@@ -72,6 +72,7 @@ export interface PublicSiteStat {
   value: number;
   suffix: string;
   backgroundImageUrl: string;
+  bg: string;
   mode: 'MANUAL' | 'AUTO_COMPUTED';
   sortOrder: number;
 }
@@ -103,8 +104,10 @@ export interface PublicWinner {
   division: string;
   title: string;
   teamName: string;
+  team: string;
   runnerUpTeamName: string | null;
   imageUrl: string;
+  img: string;
   sortOrder: number;
 }
 
@@ -114,8 +117,10 @@ export interface PublicPartner {
   name: string;
   tier: string;
   logoUrl: string;
+  logo: string;
   websiteUrl: string | null;
   darkBackground: boolean;
+  dark: boolean;
   sortOrder: number;
 }
 
@@ -243,6 +248,7 @@ async function mapToPublicStat(stat: SiteStat, activeEditionYear: number): Promi
     value: await resolveStatValue(stat, activeEditionYear),
     suffix: stat.suffix,
     backgroundImageUrl: stat.backgroundImageUrl,
+    bg: stat.backgroundImageUrl,
     mode: stat.mode,
     sortOrder: stat.sortOrder,
   };
@@ -289,8 +295,10 @@ function mapToPublicWinner(winner: Winner): PublicWinner {
     division: winner.division,
     title: winner.title,
     teamName: winner.teamName,
+    team: winner.teamName,
     runnerUpTeamName: winner.runnerUpTeamName,
     imageUrl: winner.imageUrl,
+    img: winner.imageUrl,
     sortOrder: winner.sortOrder,
   };
 }
@@ -302,13 +310,15 @@ function mapToPublicPartner(partner: Partner): PublicPartner {
     name: partner.name,
     tier: partner.tier,
     logoUrl: partner.logoUrl,
+    logo: partner.logoUrl,
     websiteUrl: partner.websiteUrl,
     darkBackground: partner.darkBackground,
+    dark: partner.darkBackground,
     sortOrder: partner.sortOrder,
   };
 }
 
-function mapToPublicAnnouncement(announcement: Announcement): PublicAnnouncement {
+export function mapToPublicAnnouncement(announcement: Announcement): PublicAnnouncement {
   return {
     id: announcement.id,
     title: announcement.title,
@@ -322,15 +332,20 @@ function mapToPublicAnnouncement(announcement: Announcement): PublicAnnouncement
   };
 }
 
-function buildPublicAnnouncementWhere(now: Date): SQL | undefined {
-  // Public callers receive both PUBLIC and ALL announcements, never CAPTAINS-only notices.
-  const audiences: Array<'PUBLIC' | 'ALL'> = ['PUBLIC', 'ALL'];
+export function buildActiveAnnouncementWhere(
+  now: Date,
+  audiences: ReadonlyArray<'PUBLIC' | 'ALL' | 'CAPTAINS'>,
+): SQL | undefined {
+  const audienceCondition =
+    audiences.length === 1
+      ? eq(announcements.targetAudience, audiences[0]!)
+      : inArray(announcements.targetAudience, [...audiences]);
 
   return and(
     isNotNull(announcements.publishedAt),
     lte(announcements.publishedAt, now),
     or(isNull(announcements.expiresAt), gt(announcements.expiresAt, now)),
-    inArray(announcements.targetAudience, audiences),
+    audienceCondition,
   );
 }
 
@@ -385,7 +400,7 @@ export async function getLandingData(): Promise<PublicLandingPayload> {
       db
         .select()
         .from(announcements)
-        .where(buildPublicAnnouncementWhere(now))
+        .where(buildActiveAnnouncementWhere(now, ['PUBLIC', 'ALL']))
         .orderBy(
           desc(announcements.isPinned),
           desc(announcements.publishedAt),
@@ -551,14 +566,16 @@ export async function getMedia(query: PublicMediaQuery): Promise<PublicMediaResp
  * Returns currently published, non-expired public announcements ordered by pinned state and recency.
  */
 export async function getAnnouncements(
-  _query: PublicAnnouncementsQuery,
+  query: PublicAnnouncementsQuery,
 ): Promise<PublicAnnouncement[]> {
   const now = new Date();
+  const audiences: Array<'PUBLIC' | 'ALL'> =
+    query.audience === 'PUBLIC' ? ['PUBLIC'] : ['PUBLIC', 'ALL'];
 
   const rows = await db
     .select()
     .from(announcements)
-    .where(buildPublicAnnouncementWhere(now))
+    .where(buildActiveAnnouncementWhere(now, audiences))
     .orderBy(
       desc(announcements.isPinned),
       desc(announcements.publishedAt),

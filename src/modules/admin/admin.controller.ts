@@ -4,12 +4,20 @@ import { created, paginated, success } from '../../lib/response.js';
 import {
   createMediaMetadataSchema,
   createMediaSchema,
+  finalizeUploadMultipartSchema,
+  finalizeUploadStagingSchema,
+  type AdminAnnouncementsQuery,
+  type AdminMediaQuery,
+  type AdminPartnersQuery,
   type AdminTeamsQuery,
+  type AdminUsersQuery,
+  type AdminWinnersQuery,
   type AuditLogsQuery,
   type CreateAnnouncementBody,
   type CreatePartnerBody,
   type CreateWinnerBody,
   type PresignMediaBody,
+  type PresignUploadBody,
   type ReviewTeamBody,
   type TeamIdParams,
   type UpdateAnnouncementBody,
@@ -24,26 +32,83 @@ import { extractAdminActor } from './admin.utils.js';
 import {
   createAnnouncement,
   deleteAnnouncement,
+  listAdminAnnouncements,
   updateAnnouncement,
 } from './announcements.service.js';
 import { listAuditLogs } from './audit-logs.service.js';
-import { updateEventConfig } from './event-config.service.js';
+import { getAdminEventConfig, updateEventConfig } from './event-config.service.js';
 import {
   createMediaFromBuffer,
   createMediaFromStaging,
   deleteMedia,
+  listAdminMedia,
   presignMediaUpload,
   updateMedia,
 } from './media.service.js';
-import { createPartner, deletePartner, updatePartner } from './partners.service.js';
-import { updateStat } from './stats.service.js';
+import {
+  createPartner,
+  deletePartner,
+  listAdminPartners,
+  updatePartner,
+} from './partners.service.js';
+import { listAdminStats, updateStat } from './stats.service.js';
 import {
   getAdminTeamDetail,
   listAdminTeams,
   reviewTeam,
 } from './teams-review.service.js';
-import { updateUserRole } from './users.service.js';
-import { createWinner, deleteWinner, updateWinner } from './winners.service.js';
+import {
+  finalizeCmsUploadFromBuffer,
+  finalizeCmsUploadFromStaging,
+  presignCmsAssetUpload,
+} from './uploads.service.js';
+import { listAdminUsers, updateUserRole } from './users.service.js';
+import {
+  createWinner,
+  deleteWinner,
+  listAdminWinners,
+  updateWinner,
+} from './winners.service.js';
+
+async function readMultipartFileAndFields(
+  request: FastifyRequest,
+): Promise<{ fields: Record<string, unknown>; fileBuffer: Buffer }> {
+  const fields: Record<string, unknown> = {};
+  let fileBuffer: Buffer | undefined;
+
+  for await (const part of request.parts()) {
+    if (part.type === 'file') {
+      fileBuffer = await part.toBuffer();
+      if (part.file.truncated) {
+        throw new ValidationError('Uploaded file exceeds maximum allowed size', [
+          { field: 'file', issue: 'FILE_TOO_LARGE', message: 'File exceeded multipart limit' },
+        ]);
+      }
+    } else {
+      fields[part.fieldname] = part.value;
+    }
+  }
+
+  if (!fileBuffer) {
+    throw new ValidationError('Image file is required for multipart upload', [
+      {
+        field: 'file',
+        issue: 'REQUIRED',
+        message: 'Multipart request must include an image file part',
+      },
+    ]);
+  }
+
+  return { fields, fileBuffer };
+}
+
+export async function getEventConfigHandler(
+  _request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const config = await getAdminEventConfig();
+  return success(reply, config);
+}
 
 export async function updateEventConfigHandler(
   request: FastifyRequest<{ Body: UpdateEventConfigBody }>,
@@ -52,6 +117,14 @@ export async function updateEventConfigHandler(
   const actor = extractAdminActor(request);
   const updated = await updateEventConfig(request.body, actor, request.log);
   return success(reply, updated);
+}
+
+export async function listWinnersHandler(
+  request: FastifyRequest<{ Querystring: AdminWinnersQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const result = await listAdminWinners(request.query);
+  return paginated(reply, result.items, result.pagination);
 }
 
 export async function createWinnerHandler(
@@ -81,6 +154,14 @@ export async function deleteWinnerHandler(
   return reply.code(204).send();
 }
 
+export async function listPartnersHandler(
+  request: FastifyRequest<{ Querystring: AdminPartnersQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const result = await listAdminPartners(request.query);
+  return paginated(reply, result.items, result.pagination);
+}
+
 export async function createPartnerHandler(
   request: FastifyRequest<{ Body: CreatePartnerBody }>,
   reply: FastifyReply,
@@ -108,6 +189,14 @@ export async function deletePartnerHandler(
   return reply.code(204).send();
 }
 
+export async function listMediaHandler(
+  request: FastifyRequest<{ Querystring: AdminMediaQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const result = await listAdminMedia(request.query);
+  return paginated(reply, result.items, result.pagination);
+}
+
 export async function presignMediaHandler(
   request: FastifyRequest<{ Body: PresignMediaBody }>,
   reply: FastifyReply,
@@ -123,32 +212,7 @@ export async function createMediaHandler(
   const actor = extractAdminActor(request);
 
   if (request.isMultipart()) {
-    const fields: Record<string, unknown> = {};
-    let fileBuffer: Buffer | undefined;
-
-    for await (const part of request.parts()) {
-      if (part.type === 'file') {
-        fileBuffer = await part.toBuffer();
-        if (part.file.truncated) {
-          throw new ValidationError('Uploaded file exceeds maximum allowed size', [
-            { field: 'file', issue: 'FILE_TOO_LARGE', message: 'File exceeded multipart limit' },
-          ]);
-        }
-      } else {
-        fields[part.fieldname] = part.value;
-      }
-    }
-
-    if (!fileBuffer) {
-      throw new ValidationError('Image file is required for multipart upload', [
-        {
-          field: 'file',
-          issue: 'REQUIRED',
-          message: 'Multipart request must include an image file part',
-        },
-      ]);
-    }
-
+    const { fields, fileBuffer } = await readMultipartFileAndFields(request);
     const metadata = createMediaMetadataSchema.parse(fields);
     const asset = await createMediaFromBuffer(metadata, fileBuffer, actor, request.log);
     return created(reply, asset);
@@ -156,6 +220,30 @@ export async function createMediaHandler(
 
   const body = createMediaSchema.parse(request.body);
   const asset = await createMediaFromStaging(body, actor, request.log);
+  return created(reply, asset);
+}
+
+export async function presignUploadHandler(
+  request: FastifyRequest<{ Body: PresignUploadBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const presigned = await presignCmsAssetUpload(request.body);
+  return success(reply, presigned);
+}
+
+export async function finalizeUploadHandler(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  if (request.isMultipart()) {
+    const { fields, fileBuffer } = await readMultipartFileAndFields(request);
+    const metadata = finalizeUploadMultipartSchema.parse(fields);
+    const asset = await finalizeCmsUploadFromBuffer(metadata, fileBuffer);
+    return created(reply, asset);
+  }
+
+  const body = finalizeUploadStagingSchema.parse(request.body);
+  const asset = await finalizeCmsUploadFromStaging(body, request.log);
   return created(reply, asset);
 }
 
@@ -177,6 +265,14 @@ export async function deleteMediaHandler(
   return reply.code(204).send();
 }
 
+export async function listStatsHandler(
+  _request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const stats = await listAdminStats();
+  return success(reply, stats);
+}
+
 export async function updateStatHandler(
   request: FastifyRequest<{ Params: { statId: string }; Body: UpdateStatBody }>,
   reply: FastifyReply,
@@ -184,6 +280,14 @@ export async function updateStatHandler(
   const actor = extractAdminActor(request);
   const stat = await updateStat(request.params.statId, request.body, actor, request.log);
   return success(reply, stat);
+}
+
+export async function listAnnouncementsHandler(
+  request: FastifyRequest<{ Querystring: AdminAnnouncementsQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const result = await listAdminAnnouncements(request.query);
+  return paginated(reply, result.items, result.pagination);
 }
 
 export async function createAnnouncementHandler(
@@ -216,6 +320,14 @@ export async function deleteAnnouncementHandler(
   const actor = extractAdminActor(request);
   await deleteAnnouncement(request.params.announcementId, actor, request.log);
   return reply.code(204).send();
+}
+
+export async function listUsersHandler(
+  request: FastifyRequest<{ Querystring: AdminUsersQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const result = await listAdminUsers(request.query);
+  return paginated(reply, result.items, result.pagination);
 }
 
 export async function updateUserRoleHandler(

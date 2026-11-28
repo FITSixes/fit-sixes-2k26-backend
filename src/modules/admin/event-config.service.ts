@@ -5,7 +5,29 @@ import { NotFoundError } from '../../lib/errors.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import { triggerRevalidation, type RevalidationLogger } from '../../services/revalidation.service.js';
 import type { UpdateEventConfigBody } from './admin.schemas.js';
-import { normalizeAuditIp, parseOptionalDate, type AdminActorContext } from './admin.utils.js';
+import {
+  normalizeAuditIp,
+  parseOptionalDate,
+  toAuditSnapshot,
+  type AdminActorContext,
+} from './admin.utils.js';
+
+/**
+ * Returns the active event configuration row for admin CMS management.
+ */
+export async function getAdminEventConfig(): Promise<EventConfig> {
+  const [config] = await db
+    .select()
+    .from(eventConfigs)
+    .where(eq(eventConfigs.isActive, true))
+    .limit(1);
+
+  if (!config) {
+    throw new NotFoundError('Active event configuration not found');
+  }
+
+  return config;
+}
 
 /**
  * Updates the active event configuration, logs CONFIG_UPDATED with before/after state,
@@ -79,8 +101,8 @@ export async function updateEventConfig(
     action: 'CONFIG_UPDATED',
     entityType: 'event_config',
     entityId: updated.id,
-    beforeState: { ...existing },
-    afterState: { ...updated },
+    beforeState: toAuditSnapshot(existing),
+    afterState: toAuditSnapshot(updated),
     ipAddress: normalizeAuditIp(actor.ipAddress),
   });
 

@@ -14,42 +14,34 @@ import * as authService from './auth.service.js';
 
 const REFRESH_COOKIE_PATH = '/api/v1/auth/refresh';
 
-function setAuthCookies(reply: FastifyReply, accessToken: string, refreshToken: string): void {
-  const secure = env.NODE_ENV === 'production';
+function buildCookieOptions(path: string) {
+  const sameSite = env.COOKIE_SAME_SITE;
+  const secure = env.NODE_ENV === 'production' || sameSite === 'none';
 
-  reply.setCookie(COOKIE_NAMES.ACCESS, accessToken, {
+  return {
     httpOnly: true,
     secure,
-    sameSite: 'lax',
-    path: '/',
+    sameSite,
+    path,
+    ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
+  };
+}
+
+function setAuthCookies(reply: FastifyReply, accessToken: string, refreshToken: string): void {
+  reply.setCookie(COOKIE_NAMES.ACCESS, accessToken, {
+    ...buildCookieOptions('/'),
     maxAge: TOKEN_TTL_SECONDS.ACCESS,
   });
 
   reply.setCookie(COOKIE_NAMES.REFRESH, refreshToken, {
-    httpOnly: true,
-    secure,
-    sameSite: 'lax',
-    path: REFRESH_COOKIE_PATH,
+    ...buildCookieOptions(REFRESH_COOKIE_PATH),
     maxAge: TOKEN_TTL_SECONDS.REFRESH,
   });
 }
 
 function clearAuthCookies(reply: FastifyReply): void {
-  const secure = env.NODE_ENV === 'production';
-
-  reply.clearCookie(COOKIE_NAMES.ACCESS, {
-    httpOnly: true,
-    secure,
-    sameSite: 'lax',
-    path: '/',
-  });
-
-  reply.clearCookie(COOKIE_NAMES.REFRESH, {
-    httpOnly: true,
-    secure,
-    sameSite: 'lax',
-    path: REFRESH_COOKIE_PATH,
-  });
+  reply.clearCookie(COOKIE_NAMES.ACCESS, buildCookieOptions('/'));
+  reply.clearCookie(COOKIE_NAMES.REFRESH, buildCookieOptions(REFRESH_COOKIE_PATH));
 }
 
 function getClientMeta(request: FastifyRequest): authService.SessionClientMeta {
