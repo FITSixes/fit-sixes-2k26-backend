@@ -1,4 +1,5 @@
 import { render } from '@react-email/components';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { createElement } from 'react';
 import { Resend } from 'resend';
 import { env } from '../config/env.js';
@@ -18,11 +19,12 @@ export interface SendEmailInput {
 
 export interface EmailSendResult {
   delivered: boolean;
-  provider: 'resend' | 'console';
+  provider: 'resend' | 'smtp' | 'console';
   messageId?: string;
 }
 
 let resendClient: Resend | null = null;
+let smtpTransporter: Transporter | null = null;
 
 function shouldUseResend(): boolean {
   if (env.NODE_ENV === 'test' || env.EMAIL_PROVIDER !== 'resend') {
@@ -35,6 +37,13 @@ function shouldUseResend(): boolean {
   return !key.startsWith('re_test_') && key !== 're_xxxxxxxxx';
 }
 
+function shouldUseSmtp(): boolean {
+  if (env.NODE_ENV === 'test' || env.EMAIL_PROVIDER !== 'smtp') {
+    return false;
+  }
+  return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
+}
+
 function getResendClient(): Resend {
   if (!resendClient) {
     resendClient = new Resend(env.RESEND_API_KEY);
@@ -42,20 +51,45 @@ function getResendClient(): Resend {
   return resendClient;
 }
 
-/**
- * Sends a transactional email via Resend or falls back to console logging in dev/test mode.
- * Never throws on transport failure so auth endpoints remain resilient.
- */
-export async function sendEmail(input: SendEmailInput): Promise<EmailSendResult> {
-  if (!shouldUseResend()) {
-    if (env.NODE_ENV !== 'test') {
-      console.info(
-        `[email:console-fallback] to=${input.to} subject="${input.subject}"\n${input.text}`,
-      );
-    }
-    return { delivered: true, provider: 'console' };
+function getSmtpTransporter(): Transporter {
+  if (!smtpTransporter) {
+    const port = env.SMTP_PORT ?? 465;
+    smtpTransporter = nodemailer.createTransport({
+      host: env.SMTP_HOST,
+      port,
+      secure: port === 465,
+      auth: {
+        user: env.SMTP_USER,
+        pass: env.SMTP_PASS?.replace(/\s+/g, ''),
+      },
+    });
   }
+  return smtpTransporter;
+}
 
+async function sendViaSmtp(input: SendEmailInput): Promise<EmailSendResult> {
+  try {
+    const transporter = getSmtpTransporter();
+    const info = await transporter.sendMail({
+      from: env.EMAIL_FROM,
+      to: input.to,
+      subject: input.subject,
+      html: input.html,
+      text: input.text,
+    });
+
+    return {
+      delivered: true,
+      provider: 'smtp',
+      messageId: info.messageId,
+    };
+  } catch (error) {
+    console.error('[email:smtp] Unexpected transport error:', error);
+    return { delivered: false, provider: 'smtp' };
+  }
+}
+
+async function sendViaResend(input: SendEmailInput): Promise<EmailSendResult> {
   try {
     const client = getResendClient();
     const response = await client.emails.send({
@@ -80,6 +114,27 @@ export async function sendEmail(input: SendEmailInput): Promise<EmailSendResult>
     console.error('[email:resend] Unexpected transport error:', error);
     return { delivered: false, provider: 'resend' };
   }
+}
+
+/**
+ * Sends a transactional email via Resend or SMTP, falling back to console logging in dev/test mode.
+ * Never throws on transport failure so auth endpoints remain resilient.
+ */
+export async function sendEmail(input: SendEmailInput): Promise<EmailSendResult> {
+  if (shouldUseResend()) {
+    return sendViaResend(input);
+  }
+
+  if (shouldUseSmtp()) {
+    return sendViaSmtp(input);
+  }
+
+  if (env.NODE_ENV !== 'test') {
+    console.info(
+      `[email:console-fallback] to=${input.to} subject="${input.subject}"\n${input.text}`,
+    );
+  }
+  return { delivered: true, provider: 'console' };
 }
 
 function resolveFrontendUrl(path: string): string {

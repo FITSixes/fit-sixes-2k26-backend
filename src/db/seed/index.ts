@@ -16,11 +16,7 @@ async function main(): Promise<void> {
   console.log('[seed] Completed successfully');
 }
 
-main()
-  .then(() => {
-    process.exit(0);
-  })
-  .catch((error: unknown) => {
-    console.error('[seed] Failed:', error);
-    process.exit(1);
-  });
+main().catch((error: unknown) => {
+  console.error('[seed] Failed:', error);
+  process.exitCode = 1;
+});

@@ -1,36 +1,13 @@
 import { Button, Link, Text } from '@react-email/components';
 import { createElement } from 'react';
 import { BaseLayout } from './components/base-layout.js';
+import { EMAIL_STYLES } from './components/theme.js';
 
 export interface PasswordResetEmailProps {
   fullName: string;
   resetUrl: string;
   expiresInHours?: number;
 }
-
-const paragraphStyle = {
-  color: '#334155',
-  fontSize: '15px',
-  lineHeight: '24px',
-  margin: '0 0 16px 0',
-};
-
-const buttonStyle = {
-  backgroundColor: '#0f172a',
-  borderRadius: '6px',
-  color: '#ffffff',
-  display: 'inline-block',
-  fontSize: '15px',
-  fontWeight: '600',
-  padding: '12px 24px',
-  textDecoration: 'none',
-};
-
-const urlFallbackStyle = {
-  color: '#0f766e',
-  fontSize: '13px',
-  wordBreak: 'break-all' as const,
-};
 
 /**
  * React Email template for password reset requests.
@@ -45,24 +22,29 @@ export function PasswordResetEmail({
     {
       preview: 'Reset your FIT Sixes 2K26 password',
       heading: 'Reset your password',
+      badge: 'Account Security',
     },
-    createElement(Text, { style: paragraphStyle }, `Hi ${fullName},`),
+    createElement(Text, { style: EMAIL_STYLES.paragraph }, `Hi ${fullName},`),
     createElement(
       Text,
-      { style: paragraphStyle },
+      { style: EMAIL_STYLES.paragraph },
       'We received a request to reset your FIT Sixes 2K26 account password. Use the button below to choose a new password.',
     ),
-    createElement(Button, { href: resetUrl, style: buttonStyle }, 'Reset Password'),
+    createElement(
+      Button,
+      { href: resetUrl, style: EMAIL_STYLES.primaryButton },
+      'Reset Password',
+    ),
     createElement(
       Text,
-      { style: { ...paragraphStyle, marginTop: '20px' } },
+      { style: { ...EMAIL_STYLES.paragraph, marginTop: '20px' } },
       `This password reset link will expire in ${expiresInHours} hour${expiresInHours === 1 ? '' : 's'}. Completing a reset revokes all active sessions.`,
     ),
     createElement(
       Text,
-      { style: paragraphStyle },
+      { style: EMAIL_STYLES.fallbackLabel },
       'If the button does not work, copy and paste this URL into your browser:',
     ),
-    createElement(Link, { href: resetUrl, style: urlFallbackStyle }, resetUrl),
+    createElement(Link, { href: resetUrl, style: EMAIL_STYLES.fallbackUrl }, resetUrl),
   );
 }

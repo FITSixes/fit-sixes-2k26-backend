@@ -206,7 +206,8 @@ export const attachSlipMetadataSchema = z.object({
   paidAmountLkr: z.coerce
     .number()
     .int('Paid amount must be a whole LKR amount')
-    .positive('Paid amount must be greater than 0'),
+    .positive('Paid amount must be greater than 0')
+    .max(2_147_483_647, 'Paid amount exceeds supported limit'),
   paidAt: z.string().datetime({ offset: true }),
 });
 
