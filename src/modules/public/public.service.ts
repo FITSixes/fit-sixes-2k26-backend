@@ -50,6 +50,20 @@ export interface PublicEventConfig {
   updatedAt: string;
 }
 
+export interface PublicHowToRegisterStep {
+  stepNumber: number;
+  title: string;
+  description: string;
+}
+
+export interface PublicBankDetails {
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  branch: string;
+  referenceFormat?: string;
+}
+
 export interface PublicHowToRegister {
   editionYear: number;
   eventName: string;
@@ -59,6 +73,8 @@ export interface PublicHowToRegister {
   registrationCloseAt: string | null;
   squadLockAt: string | null;
   divisionsConfig: DivisionsConfig;
+  steps: PublicHowToRegisterStep[];
+  bankDetails: PublicBankDetails | null;
   contactEmail: string | null;
   contactPhone: string | null;
   venueName: string | null;
@@ -440,6 +456,57 @@ export async function getEventConfig(): Promise<PublicEventConfig> {
   return mapToPublicEventConfig(activeConfig);
 }
 
+const DEFAULT_HOW_TO_REGISTER_STEPS: PublicHowToRegisterStep[] = [
+  {
+    stepNumber: 1,
+    title: 'Visit the Official Website',
+    description: 'Select "Sign Up" to begin your team registration for FIT SIXES 2K26.',
+  },
+  {
+    stepNumber: 2,
+    title: 'Sign Up & Verify Email',
+    description:
+      'Fill in your organization details (use your corporate email address for company teams) and verify your account via the link sent to your email.',
+  },
+  {
+    stepNumber: 3,
+    title: 'Sign In',
+    description: 'Once your account is created, log in to access the Captain Portal.',
+  },
+  {
+    stepNumber: 4,
+    title: 'Add, Save or Edit Teams',
+    description: 'Add your teams after logging in. Drafts are saved so you can edit them later.',
+  },
+  {
+    stepNumber: 5,
+    title: 'Confirm Your Teams',
+    description:
+      'Enter your 6 main players plus up to 2 optional reserve players and confirm your team registration.',
+  },
+  {
+    stepNumber: 6,
+    title: 'Upload Payment Slips & Documents',
+    description:
+      'Submit all payment slips together as a single document alongside required team documents and wait for committee approval.',
+  },
+  {
+    stepNumber: 7,
+    title: 'Committee Approval',
+    description:
+      'Once the organizing committee checks and approves your documents, you will receive an official confirmation email for FIT SIXES 2K26.',
+  },
+];
+
+const OFFICIAL_BANK_DETAILS: PublicBankDetails = {
+  bankName: 'Bank of Ceylon',
+  accountName: "IT Faculty Students' Union",
+  accountNumber: '74704423',
+  branch: 'University of Moratuwa branch (Branch Code: 631)',
+  referenceFormat:
+    'Company / Team Name — upload all payment slips together as a single document.',
+};
+
 /**
  * Returns registration instructions, division rules/fees, and organizer contact details.
  */
@@ -456,6 +523,8 @@ export async function getHowToRegister(): Promise<PublicHowToRegister> {
     registrationCloseAt: toIsoOrNull(activeConfig.registrationCloseAt),
     squadLockAt: toIsoOrNull(activeConfig.squadLockAt),
     divisionsConfig: activeConfig.divisionsConfig,
+    steps: DEFAULT_HOW_TO_REGISTER_STEPS,
+    bankDetails: OFFICIAL_BANK_DETAILS,
     contactEmail: activeConfig.contactEmail,
     contactPhone: activeConfig.contactPhone,
     venueName: activeConfig.venueName,

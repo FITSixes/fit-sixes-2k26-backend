@@ -1,7 +1,18 @@
-import 'dotenv/config';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import dotenv from 'dotenv';
 import { z } from 'zod';
 
 const isTest = process.env.NODE_ENV === 'test';
+
+if (!isTest) {
+  for (const filename of ['.env.local', '.env']) {
+    const filePath = resolve(process.cwd(), filename);
+    if (existsSync(filePath)) {
+      dotenv.config({ path: filePath });
+    }
+  }
+}
 
 const optionalString = z
   .string()
@@ -22,6 +33,7 @@ const envSchema = z.object({
         .min(1)
         .default('postgresql://postgres:postgres@localhost:5432/fitsixes_test')
     : z.string().min(1, 'DATABASE_URL is required'),
+  DATABASE_URL_UNPOOLED: optionalString,
   DIRECT_DATABASE_URL: optionalString,
 
   REDIS_URL: optionalString,
