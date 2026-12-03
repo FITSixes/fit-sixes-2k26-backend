@@ -9,7 +9,7 @@ export async function registerCorsPlugin(app: FastifyInstance): Promise<void> {
 
   await app.register(cors, {
     origin: (origin, cb) => {
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
         cb(null, true);
         return;
       }
