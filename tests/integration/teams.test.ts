@@ -68,6 +68,7 @@ const SNAKE_TO_CAMEL: Record<string, string> = {
   how_to_register_md: 'howToRegisterMd',
   updated_by: 'updatedBy',
   registration_code: 'registrationCode',
+  registration_group_id: 'registrationGroupId',
   captain_user_id: 'captainUserId',
   division: 'division',
   team_name: 'teamName',
@@ -1724,5 +1725,105 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     });
     expect(adminWithdrawApproved.statusCode).toBe(200);
     expect(adminWithdrawApproved.json().data.status).toBe('WITHDRAWN');
+  });
+
+  describe('registration plans', () => {
+    const planTeam = (division: string, teamName: string) => ({
+      division,
+      teamName,
+      captainName: 'Plan Captain',
+      captainEmail: 'captain@acme.lk',
+      captainPhone: '+94771111111',
+    });
+
+    async function createPlan(plan: string, planTeams: ReturnType<typeof planTeam>[]) {
+      const { authorization } = await createBearerAuthHeader({ userId: CAPTAIN_1_ID });
+      return app.inject({
+        method: 'POST',
+        url: '/api/v1/teams/plans',
+        headers: { authorization },
+        payload: { plan, organizationName: 'Acme Tech', teams: planTeams },
+      });
+    }
+
+    const comboTeams = [
+      planTeam('MENS_INDUSTRY', 'Acme Men'),
+      planTeam('WOMENS_INDUSTRY', 'Acme Women'),
+    ];
+
+    it('lists the plans publicly', async () => {
+      const res = await app.inject({ method: 'GET', url: '/api/v1/public/how-to-register' });
+      const plans = res.json().data.registrationPlans;
+      expect(Object.fromEntries(plans.map((p: { code: string; totalFeeLkr: number }) => [p.code, p.totalFeeLkr]))).toEqual({
+        SINGLE_MENS: 30000,
+        SINGLE_WOMENS: 30000,
+        COMBO: 50000,
+        MENS_2: 80000,
+        WOMENS_2: 80000,
+        MENS_2_WOMENS_1: 100000,
+        MENS_1_WOMENS_2: 100000,
+        MENS_2_WOMENS_2: 100000,
+      });
+    });
+
+    it('creates a combo, and one payment slip covers both teams', async () => {
+      const res = await createPlan('COMBO', comboTeams);
+      expect(res.statusCode).toBe(201);
+      const { data } = res.json();
+      expect(data).toMatchObject({ plan: 'COMBO', totalFeeLkr: 50000 });
+      expect(data.teams.map((t: Team) => t.feeAmountLkr)).toEqual([25000, 25000]);
+
+      mockStagingBlobs.set('staging/slips/combo.jpg', await createSampleJpegBuffer());
+      const { authorization } = await createBearerAuthHeader({ userId: CAPTAIN_1_ID });
+      const slip = await app.inject({
+        method: 'POST',
+        url: `/api/v1/teams/${data.teams[0].id}/payment-slips`,
+        headers: { authorization },
+        payload: {
+          stagingKey: 'staging/slips/combo.jpg',
+          bankName: 'Bank of Ceylon',
+          paymentMethod: 'BANK_TRANSFER',
+          referenceNumber: 'COMBO-1',
+          paidAmountLkr: 50000,
+          paidAt: new Date().toISOString(),
+        },
+      });
+      expect(slip.statusCode).toBe(201);
+      expect(slip.json().data.teamId).toBe(data.teams[0].id);
+      expect(mockStore.paymentSlips.map((s) => s.teamId).sort()).toEqual(
+        data.teams.map((t: Team) => t.id).sort(),
+      );
+    });
+
+    it('splits an uneven total without losing rupees', async () => {
+      const res = await createPlan('MENS_2_WOMENS_1', [
+        ...comboTeams,
+        planTeam('MENS_INDUSTRY', 'Acme Men B'),
+      ]);
+      const fees = res.json().data.teams.map((t: Team) => t.feeAmountLkr);
+      expect(fees).toEqual([33334, 33333, 33333]);
+    });
+
+    it('rejects mismatched teams, and creates nothing when a team name is duplicated', async () => {
+      const mismatch = await createPlan('COMBO', [comboTeams[0]!]);
+      expect(mismatch.statusCode).toBe(400);
+      expect(mismatch.json().error.details[0].issue).toBe('PLAN_TEAMS_MISMATCH');
+
+      const duplicate = await createPlan('MENS_2', [comboTeams[0]!, comboTeams[0]!]);
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error.code).toBe('DUPLICATE_TEAM_NAME');
+      expect(mockStore.teams).toHaveLength(0);
+    });
+
+    it('allows one active plan until its teams are withdrawn', async () => {
+      await createPlan('COMBO', comboTeams);
+      const second = await createPlan('SINGLE_MENS', [planTeam('MENS_INDUSTRY', 'Acme B')]);
+      expect(second.statusCode).toBe(409);
+      expect(second.json().error.code).toBe('PLAN_ALREADY_ACTIVE');
+
+      mockStore.teams.forEach((team) => (team.status = 'WITHDRAWN'));
+      const third = await createPlan('SINGLE_MENS', [planTeam('MENS_INDUSTRY', 'Acme B')]);
+      expect(third.statusCode).toBe(201);
+    });
   });
 });

@@ -33,6 +33,10 @@ export const teams = pgTable(
     viceCaptainPhone: varchar('vice_captain_phone', { length: 30 }),
     status: teamStatusEnum('status').notNull().default('DRAFT'),
     feeAmountLkr: integer('fee_amount_lkr').notNull(),
+    // Set only on teams created together through a registration plan; shared by every team in the plan.
+    registrationGroupId: uuid('registration_group_id'),
+    registrationPlan: varchar('registration_plan', { length: 32 }),
+    planTotalLkr: integer('plan_total_lkr'),
     reviewNotes: text('review_notes'),
     reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'set null' }),
     reviewedAt: timestamp('reviewed_at', { withTimezone: true, mode: 'date' }),

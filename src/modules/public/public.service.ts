@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
+import { REGISTRATION_PLANS, type RegistrationPlan } from '../../config/registration-plans.js';
 import { db } from '../../db/index.js';
 import {
   announcements,
@@ -73,6 +74,7 @@ export interface PublicHowToRegister {
   registrationCloseAt: string | null;
   squadLockAt: string | null;
   divisionsConfig: DivisionsConfig;
+  registrationPlans: readonly RegistrationPlan[];
   steps: PublicHowToRegisterStep[];
   bankDetails: PublicBankDetails | null;
   contactEmail: string | null;
@@ -523,6 +525,7 @@ export async function getHowToRegister(): Promise<PublicHowToRegister> {
     registrationCloseAt: toIsoOrNull(activeConfig.registrationCloseAt),
     squadLockAt: toIsoOrNull(activeConfig.squadLockAt),
     divisionsConfig: activeConfig.divisionsConfig,
+    registrationPlans: REGISTRATION_PLANS,
     steps: DEFAULT_HOW_TO_REGISTER_STEPS,
     bankDetails: OFFICIAL_BANK_DETAILS,
     contactEmail: activeConfig.contactEmail,

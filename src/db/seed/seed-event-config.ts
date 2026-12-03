@@ -6,7 +6,7 @@ const DEFAULT_DIVISIONS_CONFIG: DivisionsConfig = {
   MENS_INDUSTRY: {
     enabled: true,
     label: "Men's Industry",
-    feeAmountLkr: 25000,
+    feeAmountLkr: 30000,
     maxTeams: 32,
     minSquadSize: 6,
     maxSquadSize: 8,
@@ -15,7 +15,7 @@ const DEFAULT_DIVISIONS_CONFIG: DivisionsConfig = {
   WOMENS_INDUSTRY: {
     enabled: true,
     label: "Women's Industry",
-    feeAmountLkr: 20000,
+    feeAmountLkr: 30000,
     maxTeams: 16,
     minSquadSize: 6,
     maxSquadSize: 8,
@@ -45,7 +45,7 @@ const DEFAULT_HOW_TO_REGISTER_MD = `## How to Register for FIT Sixes 2K26
 
 1. **Create a Captain Account:** Sign up and verify your email address.
 2. **Build Your Squad:** Enter your team details and register 6 playing members plus up to 2 substitutes.
-3. **Complete Bank Transfer:** Transfer the applicable division entry fee and upload your deposit slip.
+3. **Complete Bank Transfer:** Transfer the fee for your registration plan and upload your deposit slip.
 4. **Committee Verification:** Our organizing committee will verify your slip and confirm your slot via email.
 `;
 
@@ -64,9 +64,9 @@ export async function seedEventConfig(adminUserId: string): Promise<void> {
   await db.insert(eventConfigs).values({
     editionYear: 2026,
     eventName: 'FIT Sixes 2K26',
-    eventStartAt: null,
+    eventStartAt: new Date('2026-12-19T08:00:00+05:30'),
     timezone: 'Asia/Colombo',
-    heroBadgeText: 'Date announcing soon',
+    heroBadgeText: '19 Dec 2026 · UoM Ground',
     isPreviewMode: true,
     previewNoticeText: 'Design preview, not the live site',
     registrationOpenAt: null,
@@ -74,10 +74,10 @@ export async function seedEventConfig(adminUserId: string): Promise<void> {
     squadLockAt: null,
     partnerSectionLabel: 'Our 2025 partners',
     partnerDisplayYear: 2025,
-    venueName: 'University of Moratuwa Grounds',
+    venueName: 'University of Moratuwa Ground',
     venueMapUrl: null,
-    contactEmail: 'info@fitsixes.lk',
-    contactPhone: '+94770000000',
+    contactEmail: 'itfsu.fitsixes@gmail.com',
+    contactPhone: '+94775437008',
     divisionsConfig: DEFAULT_DIVISIONS_CONFIG,
     howToRegisterMd: DEFAULT_HOW_TO_REGISTER_MD,
     isActive: true,

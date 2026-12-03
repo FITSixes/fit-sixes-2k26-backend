@@ -7,6 +7,7 @@ import { authorize } from '../../middleware/authorize.js';
 import { requireVerifiedEmail } from '../../middleware/require-verified.js';
 import {
   attachSlipHandler,
+  createPlanRegistrationHandler,
   createTeamHandler,
   getTeamByIdHandler,
   listMyTeamsHandler,
@@ -18,6 +19,7 @@ import {
   withdrawTeamHandler,
 } from './teams.controller.js';
 import {
+  createPlanRegistrationSchema,
   createTeamSchema,
   presignSlipSchema,
   putPlayersSchema,
@@ -72,6 +74,16 @@ const captainOrAdminTeamRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     createTeamHandler,
+  );
+
+  typedApp.post(
+    '/plans',
+    {
+      schema: {
+        body: createPlanRegistrationSchema,
+      },
+    },
+    createPlanRegistrationHandler,
   );
 
   typedApp.patch(

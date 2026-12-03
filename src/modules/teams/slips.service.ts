@@ -1,5 +1,5 @@
 import { PutObjectCommand } from '@aws-sdk/client-s3';
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray, ne } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { nanoid } from 'nanoid';
 import { UPLOAD_LIMITS } from '../../config/constants.js';
@@ -94,22 +94,39 @@ async function persistValidatedPaymentSlip(
     }),
   );
 
-  const [created] = await db
+  // A plan is paid once, so its slip is recorded on every plan team that is still editable.
+  const planTeams = team.registrationGroupId
+    ? await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.registrationGroupId, team.registrationGroupId),
+            inArray(teams.status, ['DRAFT', 'CHANGES_REQUESTED']),
+            ne(teams.id, team.id),
+          ),
+        )
+    : [];
+
+  const createdSlips = await db
     .insert(paymentSlips)
-    .values({
-      teamId: team.id,
-      uploadedBy: actor.userId,
-      fileKey,
-      fileMimeType: validated.mimeType,
-      fileSizeBytes: validated.sizeBytes,
-      bankName: metadata.bankName,
-      paymentMethod: metadata.paymentMethod,
-      referenceNumber: metadata.referenceNumber,
-      paidAmountLkr: metadata.paidAmountLkr,
-      paidAt: new Date(metadata.paidAt),
-      status: 'PENDING',
-    })
+    .values(
+      [team.id, ...planTeams.map((planTeam) => planTeam.id)].map((teamId) => ({
+        teamId,
+        uploadedBy: actor.userId,
+        fileKey,
+        fileMimeType: validated.mimeType,
+        fileSizeBytes: validated.sizeBytes,
+        bankName: metadata.bankName,
+        paymentMethod: metadata.paymentMethod,
+        referenceNumber: metadata.referenceNumber,
+        paidAmountLkr: metadata.paidAmountLkr,
+        paidAt: new Date(metadata.paidAt),
+        status: 'PENDING' as const,
+      })),
+    )
     .returning();
+  const created = createdSlips.find((slip) => slip.teamId === team.id);
 
   if (!created) {
     throw new Error('Failed to create payment slip record');

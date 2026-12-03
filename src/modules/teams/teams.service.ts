@@ -1,5 +1,7 @@
-import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+import { and, asc, desc, DrizzleQueryError, eq, inArray, isNotNull, ne, sql } from 'drizzle-orm';
 import type { UserRole } from '../../config/constants.js';
+import { REGISTRATION_PLANS, splitPlanFee } from '../../config/registration-plans.js';
 import { db, withTransaction, type Database, type TransactionDatabase } from '../../db/index.js';
 import {
   announcements,
@@ -9,6 +11,7 @@ import {
   teams,
   type DivisionRuleConfig,
   type EventConfig,
+  type NewTeam,
   type PaymentSlip,
   type Player,
   type Team,
@@ -27,7 +30,12 @@ import {
   mapToPublicAnnouncement,
   type PublicAnnouncement,
 } from '../public/public.service.js';
-import type { CreateTeamBody, PlayerInput, UpdateTeamBody } from './teams.schemas.js';
+import type {
+  CreatePlanRegistrationBody,
+  CreateTeamBody,
+  PlayerInput,
+  UpdateTeamBody,
+} from './teams.schemas.js';
 
 export const MAX_DRAFTS_PER_USER = 5;
 
@@ -53,6 +61,13 @@ export interface TeamWithDetails extends Team {
   paymentSlips: PublicPaymentSlip[];
 }
 
+export interface PlanRegistration {
+  registrationGroupId: string;
+  plan: string;
+  totalFeeLkr: number;
+  teams: TeamWithDetails[];
+}
+
 export interface NormalizedPlayerRecord {
   index: number;
   fullName: string;
@@ -66,11 +81,13 @@ export interface NormalizedPlayerRecord {
 }
 
 export function isUniqueViolation(error: unknown): boolean {
+  // Drizzle wraps driver errors, leaving the Postgres code on `cause`.
+  const source = error instanceof DrizzleQueryError ? error.cause : error;
   return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: string }).code === '23505'
+    typeof source === 'object' &&
+    source !== null &&
+    'code' in source &&
+    (source as { code?: string }).code === '23505'
   );
 }
 
@@ -443,23 +460,17 @@ export async function listMyTeams(userId: string): Promise<TeamWithDetails[]> {
   }));
 }
 
-/**
- * Creates a new DRAFT team after validating active registration window, division status, draft cap, and team name uniqueness.
- */
-export async function createTeam(
+async function assertDraftCapacity(
+  client: TeamsDbClient,
   userId: string,
-  input: CreateTeamBody,
-): Promise<TeamWithDetails> {
-  const config = await getActiveEventConfig(db);
-  assertRegistrationWindowOpen(config);
-  const divisionRule = getEnabledDivisionRule(config, input.division);
-
-  const [draftCountRow] = await db
+  newDrafts = 1,
+): Promise<void> {
+  const [draftCountRow] = await client
     .select({ count: sql<number>`count(*)::int` })
     .from(teams)
     .where(and(eq(teams.captainUserId, userId), eq(teams.status, 'DRAFT')));
 
-  if ((draftCountRow?.count ?? 0) >= MAX_DRAFTS_PER_USER) {
+  if ((draftCountRow?.count ?? 0) + newDrafts > MAX_DRAFTS_PER_USER) {
     throw new ConflictError(
       `Maximum limit of ${MAX_DRAFTS_PER_USER} draft teams reached`,
       [
@@ -472,35 +483,24 @@ export async function createTeam(
       'MAX_DRAFTS_REACHED',
     );
   }
+}
 
-  await assertTeamNameAvailable(db, {
-    editionYear: config.editionYear,
-    division: input.division,
-    teamName: input.teamName,
-  });
+async function insertDraftTeam(
+  client: TeamsDbClient,
+  values: NewTeam & { editionYear: number },
+): Promise<TeamWithDetails> {
+  await assertTeamNameAvailable(client, values);
 
   let createdTeam: Team | undefined;
   try {
-    [createdTeam] = await db
+    [createdTeam] = await client
       .insert(teams)
-      .values({
-        editionYear: config.editionYear,
-        captainUserId: userId,
-        division: input.division,
-        teamName: input.teamName,
-        organizationName: input.organizationName,
-        captainName: input.captainName,
-        captainEmail: input.captainEmail,
-        captainPhone: input.captainPhone,
-        viceCaptainPhone: input.viceCaptainPhone ?? null,
-        status: 'DRAFT',
-        feeAmountLkr: divisionRule.feeAmountLkr,
-      })
+      .values({ ...values, status: 'DRAFT' })
       .returning();
   } catch (error) {
     if (isUniqueViolation(error)) {
       throw new ConflictError(
-        `Team name "${input.teamName}" is already taken in this division`,
+        `Team name "${values.teamName}" is already taken in this division`,
         [
           {
             field: 'teamName',
@@ -523,6 +523,112 @@ export async function createTeam(
     players: [],
     paymentSlips: [],
   };
+}
+
+/**
+ * Creates a new DRAFT team after validating active registration window, division status, draft cap, and team name uniqueness.
+ */
+export async function createTeam(
+  userId: string,
+  input: CreateTeamBody,
+): Promise<TeamWithDetails> {
+  const config = await getActiveEventConfig(db);
+  assertRegistrationWindowOpen(config);
+  const divisionRule = getEnabledDivisionRule(config, input.division);
+  await assertDraftCapacity(db, userId);
+
+  return insertDraftTeam(db, {
+    ...input,
+    editionYear: config.editionYear,
+    captainUserId: userId,
+    feeAmountLkr: divisionRule.feeAmountLkr,
+  });
+}
+
+/**
+ * Creates every DRAFT team of a company registration plan atomically, priced from the plan rather than per division.
+ * An account can hold one active plan per edition, so the Bronze Partnership fee cannot be avoided by stacking plans.
+ */
+export async function createPlanRegistration(
+  userId: string,
+  input: CreatePlanRegistrationBody,
+): Promise<PlanRegistration> {
+  const plan = REGISTRATION_PLANS.find((entry) => entry.code === input.plan)!;
+  const mensTeams = input.teams.filter((team) => team.division === 'MENS_INDUSTRY').length;
+  const womensTeams = input.teams.length - mensTeams;
+
+  if (mensTeams !== plan.mensTeams || womensTeams !== plan.womensTeams) {
+    throw new ValidationError('Teams do not match the selected registration plan', [
+      {
+        field: 'teams',
+        issue: 'PLAN_TEAMS_MISMATCH',
+        message: `${plan.code} requires ${plan.mensTeams} men's and ${plan.womensTeams} women's team(s), received ${mensTeams} and ${womensTeams}`,
+      },
+    ]);
+  }
+
+  return withTransaction(async (tx) => {
+    const config = await getActiveEventConfig(tx);
+    assertRegistrationWindowOpen(config);
+    for (const team of input.teams) {
+      getEnabledDivisionRule(config, team.division);
+    }
+
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`registration-plan:${userId}`}))`,
+    );
+
+    const [activePlanTeam] = await tx
+      .select({ id: teams.id })
+      .from(teams)
+      .where(
+        and(
+          eq(teams.captainUserId, userId),
+          eq(teams.editionYear, config.editionYear),
+          isNotNull(teams.registrationGroupId),
+          ne(teams.status, 'WITHDRAWN'),
+          ne(teams.status, 'REJECTED'),
+        ),
+      )
+      .limit(1);
+
+    if (activePlanTeam) {
+      throw new ConflictError(
+        'You already have an active registration plan. Withdraw its teams before choosing another.',
+        [{ field: 'plan', issue: 'PLAN_ALREADY_ACTIVE' }],
+        'PLAN_ALREADY_ACTIVE',
+      );
+    }
+
+    await assertDraftCapacity(tx, userId, input.teams.length);
+
+    const registrationGroupId = randomUUID();
+    const fees = splitPlanFee(plan.totalFeeLkr, input.teams.length);
+    const createdTeams: TeamWithDetails[] = [];
+
+    // Sequential so the name check also catches duplicates within this request.
+    for (const [index, team] of input.teams.entries()) {
+      createdTeams.push(
+        await insertDraftTeam(tx, {
+          ...team,
+          organizationName: input.organizationName,
+          editionYear: config.editionYear,
+          captainUserId: userId,
+          feeAmountLkr: fees[index]!,
+          registrationGroupId,
+          registrationPlan: plan.code,
+          planTotalLkr: plan.totalFeeLkr,
+        }),
+      );
+    }
+
+    return {
+      registrationGroupId,
+      plan: plan.code,
+      totalFeeLkr: plan.totalFeeLkr,
+      teams: createdTeams,
+    };
+  });
 }
 
 /**
