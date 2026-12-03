@@ -44,9 +44,19 @@ const SLIP_UPLOAD_RATE_LIMIT = {
   },
 };
 
-const verifiedTeamSubmitRoutes: FastifyPluginAsync = async (app) => {
+const verifiedTeamRoutes: FastifyPluginAsync = async (app) => {
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
   typedApp.addHook('onRequest', requireVerifiedEmail);
+
+  typedApp.post(
+    '/plans',
+    {
+      schema: {
+        body: createPlanRegistrationSchema,
+      },
+    },
+    createPlanRegistrationHandler,
+  );
 
   typedApp.post(
     '/:teamId/submit',
@@ -74,16 +84,6 @@ const captainOrAdminTeamRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     createTeamHandler,
-  );
-
-  typedApp.post(
-    '/plans',
-    {
-      schema: {
-        body: createPlanRegistrationSchema,
-      },
-    },
-    createPlanRegistrationHandler,
   );
 
   typedApp.patch(
@@ -141,7 +141,7 @@ const captainOrAdminTeamRoutes: FastifyPluginAsync = async (app) => {
     withdrawTeamHandler,
   );
 
-  await typedApp.register(verifiedTeamSubmitRoutes);
+  await typedApp.register(verifiedTeamRoutes);
 };
 
 export const teamsRoutes: FastifyPluginAsync = async (app) => {

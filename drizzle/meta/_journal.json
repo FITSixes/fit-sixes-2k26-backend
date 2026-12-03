@@ -36,6 +36,13 @@
       "when": 1796285252788,
       "tag": "0004_registration_plans",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796287268828,
+      "tag": "0005_partner_accounts",
+      "breakpoints": true
     }
   ]
 }

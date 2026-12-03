@@ -263,6 +263,7 @@ export function createInMemoryAuthDb() {
               const row: Record<string, unknown> = {
                 id: randomUUID(),
                 role: 'CAPTAIN',
+                isPartner: false,
                 emailVerifiedAt: null,
                 isActive: true,
                 lastLoginAt: null,

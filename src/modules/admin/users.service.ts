@@ -6,7 +6,7 @@ import { paginatedQuery, parsePagination, parseSortOrder } from '../../lib/pagin
 import type { PaginationMeta } from '../../lib/response.js';
 import { writeAuditLog } from '../../services/audit.service.js';
 import { revokeAllUserSessions } from '../../services/session.service.js';
-import type { AdminUsersQuery, UpdateUserRoleBody } from './admin.schemas.js';
+import type { AdminUsersQuery, UpdateUserPartnerBody, UpdateUserRoleBody } from './admin.schemas.js';
 import type { AdminActorContext } from './admin.utils.js';
 
 export interface AdminUserPublic {
@@ -16,6 +16,7 @@ export interface AdminUserPublic {
   phone: string;
   organizationType: User['organizationType'];
   organizationName: string;
+  isPartner: boolean;
   role: User['role'];
   emailVerifiedAt: Date | null;
   isActive: boolean;
@@ -49,6 +50,7 @@ const ADMIN_USER_PUBLIC_COLUMNS = {
   phone: users.phone,
   organizationType: users.organizationType,
   organizationName: users.organizationName,
+  isPartner: users.isPartner,
   role: users.role,
   emailVerifiedAt: users.emailVerifiedAt,
   isActive: users.isActive,
@@ -65,6 +67,7 @@ function toAdminUserPublic(user: AdminUserPublic): AdminUserPublic {
     phone: user.phone,
     organizationType: user.organizationType,
     organizationName: user.organizationName,
+    isPartner: user.isPartner,
     role: user.role,
     emailVerifiedAt: user.emailVerifiedAt,
     isActive: user.isActive,
@@ -165,6 +168,43 @@ export async function updateUserRole(
     entityId: userId,
     beforeState: { role: before.role },
     afterState: { role: updated.role },
+    ipAddress: actor.ipAddress,
+  });
+
+  return toAdminUserPublic(updated);
+}
+
+/**
+ * Marks an account as a Platinum, Gold or Silver partner, letting it register company teams outside the standard plans.
+ */
+export async function updateUserPartner(
+  userId: string,
+  input: UpdateUserPartnerBody,
+  actor: AdminActorContext,
+): Promise<AdminUserPublic> {
+  const [before] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+
+  if (!before) {
+    throw new NotFoundError('User not found');
+  }
+
+  const [updated] = await db
+    .update(users)
+    .set({ isPartner: input.isPartner, updatedAt: new Date() })
+    .where(eq(users.id, userId))
+    .returning();
+
+  if (!updated) {
+    throw new NotFoundError('User not found');
+  }
+
+  await writeAuditLog({
+    actorUserId: actor.actorUserId,
+    action: 'USER_PARTNER_CHANGED',
+    entityType: 'user',
+    entityId: userId,
+    beforeState: { isPartner: before.isPartner },
+    afterState: { isPartner: updated.isPartner },
     ipAddress: actor.ipAddress,
   });
 

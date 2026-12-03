@@ -280,6 +280,7 @@ function createInitialStore(): AdminStore {
         phone: '+94770000001',
         organizationType: 'INTERNAL',
         organizationName: 'FIT Committee',
+        isPartner: false,
         role: 'ADMIN',
         emailVerifiedAt: now,
         isActive: true,
@@ -295,6 +296,7 @@ function createInitialStore(): AdminStore {
         phone: '+94770000002',
         organizationType: 'INTERNAL',
         organizationName: 'FIT Committee',
+        isPartner: false,
         role: 'REVIEWER',
         emailVerifiedAt: now,
         isActive: true,
@@ -310,6 +312,7 @@ function createInitialStore(): AdminStore {
         phone: '+94770000003',
         organizationType: 'UNIVERSITY',
         organizationName: 'UoM',
+        isPartner: false,
         role: 'CAPTAIN',
         emailVerifiedAt: now,
         isActive: true,
@@ -325,6 +328,7 @@ function createInitialStore(): AdminStore {
         phone: '+94770000004',
         organizationType: 'INTERNAL',
         organizationName: 'FIT Committee',
+        isPartner: false,
         role: 'SCORER',
         emailVerifiedAt: now,
         isActive: true,
@@ -745,6 +749,11 @@ describe('Admin CMS integration (/api/v1/admin/*)', () => {
         },
         { method: 'PATCH' as const, url: `/api/v1/admin/stats/${STAT_ID}`, payload: { manualValue: 99 } },
         { method: 'PATCH' as const, url: `/api/v1/admin/users/${CAPTAIN_ID}/role`, payload: { role: 'SCORER' } },
+        {
+          method: 'PATCH' as const,
+          url: `/api/v1/admin/users/${CAPTAIN_ID}/partner`,
+          payload: { isPartner: true },
+        },
         { method: 'GET' as const, url: '/api/v1/admin/audit-logs' },
       ];
 
@@ -1102,6 +1111,18 @@ describe('Admin CMS integration (/api/v1/admin/*)', () => {
   });
 
   describe('User Role Governance & Audit Logs', () => {
+    it('marks an account as a partner and writes an audit log', async () => {
+      const res = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/admin/users/${CAPTAIN_ID}/partner`,
+        headers: { authorization: adminAuth },
+        payload: { isPartner: true },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data).toMatchObject({ id: CAPTAIN_ID, isPartner: true });
+      expect(store.auditLogs[0]?.action).toBe('USER_PARTNER_CHANGED');
+    });
+
     it('updates user role, revokes all active sessions for target user, and writes USER_ROLE_CHANGED audit log', async () => {
       const res = await app.inject({
         method: 'PATCH',
@@ -1481,6 +1502,7 @@ describe('Admin CMS integration (/api/v1/admin/*)', () => {
         phone: '+94770000099',
         organizationType: 'INDUSTRY',
         organizationName: 'WSO2 Lanka',
+        isPartner: false,
         role: 'CAPTAIN',
         emailVerifiedAt: null,
         isActive: false,

@@ -30,6 +30,7 @@ import {
   updateMediaHandler,
   updatePartnerHandler,
   updateStatHandler,
+  updateUserPartnerHandler,
   updateUserRoleHandler,
   updateWinnerHandler,
 } from './admin.controller.js';
@@ -57,6 +58,7 @@ import {
   updateMediaSchema,
   updatePartnerSchema,
   updateStatSchema,
+  updateUserPartnerSchema,
   updateUserRoleSchema,
   updateWinnerSchema,
   userIdParamsSchema,
@@ -255,6 +257,17 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     updateUserRoleHandler,
+  );
+
+  typedApp.patch(
+    '/users/:userId/partner',
+    {
+      schema: {
+        params: userIdParamsSchema,
+        body: updateUserPartnerSchema,
+      },
+    },
+    updateUserPartnerHandler,
   );
 
   // Audit logs

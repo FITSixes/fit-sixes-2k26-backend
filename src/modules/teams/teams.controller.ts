@@ -74,7 +74,7 @@ export async function createTeamHandler(
   reply: FastifyReply,
 ): Promise<FastifyReply> {
   const actor = extractTeamActor(request);
-  const team = await createTeam(actor.userId, request.body);
+  const team = await createTeam(actor.userId, request.body, actor.role);
   return created(reply, team);
 }
 
