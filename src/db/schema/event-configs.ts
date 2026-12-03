@@ -29,7 +29,7 @@ export type DivisionKey =
   | 'MENS_UNIVERSITY'
   | 'WOMENS_UNIVERSITY';
 
-export type DivisionsConfig = Record<DivisionKey, DivisionRuleConfig>;
+export type DivisionsConfig = Partial<Record<DivisionKey, DivisionRuleConfig>>;
 
 export const eventConfigs = pgTable(
   'event_configs',

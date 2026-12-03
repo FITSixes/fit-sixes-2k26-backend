@@ -105,10 +105,10 @@ export const divisionRuleSchema = z
   });
 
 export const divisionsConfigSchema = z.object({
-  MENS_INDUSTRY: divisionRuleSchema,
-  WOMENS_INDUSTRY: divisionRuleSchema,
-  MENS_UNIVERSITY: divisionRuleSchema,
-  WOMENS_UNIVERSITY: divisionRuleSchema,
+  MENS_INDUSTRY: divisionRuleSchema.optional(),
+  WOMENS_INDUSTRY: divisionRuleSchema.optional(),
+  MENS_UNIVERSITY: divisionRuleSchema.optional(),
+  WOMENS_UNIVERSITY: divisionRuleSchema.optional(),
 });
 
 export const updateEventConfigSchema = z.object({
