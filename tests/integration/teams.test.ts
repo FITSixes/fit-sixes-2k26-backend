@@ -1396,7 +1396,7 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     expect(myTeamsRes.json().data[0].paymentSlips[0].fileKey).toBeUndefined();
 
     // Division full capacity check: set WOMENS_INDUSTRY maxTeams = 1, cap2 creates & tries to submit
-    mockStore.eventConfigs[0]!.divisionsConfig.WOMENS_INDUSTRY.maxTeams = 1;
+    mockStore.eventConfigs[0]!.divisionsConfig.WOMENS_INDUSTRY!.maxTeams = 1;
     const cap2TeamRes = await app.inject({
       method: 'POST',
       url: '/api/v1/teams',
@@ -1444,7 +1444,7 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     expect(divisionFullRes.json().error.code).toBe('DIVISION_FULL');
 
     // With allowWaitlist = true -> transitions to WAITLISTED
-    mockStore.eventConfigs[0]!.divisionsConfig.WOMENS_INDUSTRY.allowWaitlist = true;
+    mockStore.eventConfigs[0]!.divisionsConfig.WOMENS_INDUSTRY!.allowWaitlist = true;
     const waitlistedRes = await app.inject({
       method: 'POST',
       url: `/api/v1/teams/${cap2TeamId}/submit`,
