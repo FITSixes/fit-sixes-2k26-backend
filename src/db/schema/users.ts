@@ -22,6 +22,8 @@ export const users = pgTable(
     organizationType: organizationTypeEnum('organization_type').notNull(),
     organizationName: varchar('organization_name', { length: 150 }).notNull(),
     role: userRoleEnum('role').notNull().default('CAPTAIN'),
+    // Platinum, Gold or Silver partner: may register company teams outside the standard plans.
+    isPartner: boolean('is_partner').notNull().default(false),
     emailVerifiedAt: timestamp('email_verified_at', { withTimezone: true, mode: 'date' }),
     isActive: boolean('is_active').notNull().default(true),
     lastLoginAt: timestamp('last_login_at', { withTimezone: true, mode: 'date' }),

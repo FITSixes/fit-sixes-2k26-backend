@@ -25,6 +25,7 @@ import {
   type UpdateMediaBody,
   type UpdatePartnerBody,
   type UpdateStatBody,
+  type UpdateUserPartnerBody,
   type UpdateUserRoleBody,
   type UpdateWinnerBody,
 } from './admin.schemas.js';
@@ -62,7 +63,7 @@ import {
   finalizeCmsUploadFromStaging,
   presignCmsAssetUpload,
 } from './uploads.service.js';
-import { listAdminUsers, updateUserRole } from './users.service.js';
+import { listAdminUsers, updateUserPartner, updateUserRole } from './users.service.js';
 import {
   createWinner,
   deleteWinner,
@@ -328,6 +329,15 @@ export async function listUsersHandler(
 ): Promise<FastifyReply> {
   const result = await listAdminUsers(request.query);
   return paginated(reply, result.items, result.pagination);
+}
+
+export async function updateUserPartnerHandler(
+  request: FastifyRequest<{ Params: { userId: string }; Body: UpdateUserPartnerBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractAdminActor(request);
+  const updatedUser = await updateUserPartner(request.params.userId, request.body, actor);
+  return success(reply, updatedUser);
 }
 
 export async function updateUserRoleHandler(

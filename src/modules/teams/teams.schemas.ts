@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { REGISTRATION_PLAN_CODES } from '../../config/registration-plans.js';
 
 const PHONE_REGEX = /^\+?[0-9\s\-()]{7,30}$/;
 
@@ -89,6 +90,19 @@ export const createTeamSchema = z.object({
     .trim()
     .regex(PHONE_REGEX, 'Please provide a valid captain phone number'),
   viceCaptainPhone: optionalNullablePhoneField,
+});
+
+export const createPlanRegistrationSchema = z.object({
+  plan: z.enum(REGISTRATION_PLAN_CODES),
+  organizationName: createTeamSchema.shape.organizationName,
+  teams: z
+    .array(
+      createTeamSchema.omit({ organizationName: true }).extend({
+        division: z.enum(['MENS_INDUSTRY', 'WOMENS_INDUSTRY']),
+      }),
+    )
+    .min(1)
+    .max(4),
 });
 
 export const updateTeamSchema = z.object({
@@ -222,6 +236,7 @@ export const attachSlipSchema = attachSlipMetadataSchema.extend({
 export type TeamIdParams = z.infer<typeof teamIdParamsSchema>;
 export type SlipIdParams = z.infer<typeof slipIdParamsSchema>;
 export type CreateTeamBody = z.infer<typeof createTeamSchema>;
+export type CreatePlanRegistrationBody = z.infer<typeof createPlanRegistrationSchema>;
 export type UpdateTeamBody = z.infer<typeof updateTeamSchema>;
 export type PlayerInput = z.infer<typeof playerInputSchema>;
 export type PutPlayersBody = z.infer<typeof putPlayersSchema>;

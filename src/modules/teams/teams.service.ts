@@ -1,5 +1,7 @@
-import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+import { and, asc, desc, DrizzleQueryError, eq, inArray, ne, notInArray, sql } from 'drizzle-orm';
 import type { UserRole } from '../../config/constants.js';
+import { REGISTRATION_PLANS, splitPlanFee } from '../../config/registration-plans.js';
 import { db, withTransaction, type Database, type TransactionDatabase } from '../../db/index.js';
 import {
   announcements,
@@ -7,11 +9,14 @@ import {
   paymentSlips,
   players,
   teams,
+  users,
   type DivisionRuleConfig,
   type EventConfig,
+  type NewTeam,
   type PaymentSlip,
   type Player,
   type Team,
+  type User,
 } from '../../db/schema/index.js';
 import {
   ConflictError,
@@ -27,7 +32,13 @@ import {
   mapToPublicAnnouncement,
   type PublicAnnouncement,
 } from '../public/public.service.js';
-import type { CreateTeamBody, PlayerInput, UpdateTeamBody } from './teams.schemas.js';
+import { companyKey, isSameCompany } from './company.js';
+import type {
+  CreatePlanRegistrationBody,
+  CreateTeamBody,
+  PlayerInput,
+  UpdateTeamBody,
+} from './teams.schemas.js';
 
 export const MAX_DRAFTS_PER_USER = 5;
 
@@ -37,6 +48,8 @@ const CAPTAIN_WITHDRAWABLE_STATUSES = new Set<Team['status']>([
   'WAITLISTED',
   'PENDING_VERIFICATION',
 ]);
+
+const COMPANY_DIVISIONS: Team['division'][] = ['MENS_INDUSTRY', 'WOMENS_INDUSTRY'];
 
 export type TeamsDbClient = Database | TransactionDatabase;
 
@@ -53,6 +66,15 @@ export interface TeamWithDetails extends Team {
   paymentSlips: PublicPaymentSlip[];
 }
 
+export interface PlanRegistration {
+  registrationGroupId: string;
+  plan: string;
+  totalFeeLkr: number;
+  /** Still to be paid, after payment slips already uploaded for this registration. */
+  amountDueLkr: number;
+  teams: TeamWithDetails[];
+}
+
 export interface NormalizedPlayerRecord {
   index: number;
   fullName: string;
@@ -66,11 +88,13 @@ export interface NormalizedPlayerRecord {
 }
 
 export function isUniqueViolation(error: unknown): boolean {
+  // Drizzle wraps driver errors, leaving the Postgres code on `cause`.
+  const source = error instanceof DrizzleQueryError ? error.cause : error;
   return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: string }).code === '23505'
+    typeof source === 'object' &&
+    source !== null &&
+    'code' in source &&
+    (source as { code?: string }).code === '23505'
   );
 }
 
@@ -443,23 +467,17 @@ export async function listMyTeams(userId: string): Promise<TeamWithDetails[]> {
   }));
 }
 
-/**
- * Creates a new DRAFT team after validating active registration window, division status, draft cap, and team name uniqueness.
- */
-export async function createTeam(
+async function assertDraftCapacity(
+  client: TeamsDbClient,
   userId: string,
-  input: CreateTeamBody,
-): Promise<TeamWithDetails> {
-  const config = await getActiveEventConfig(db);
-  assertRegistrationWindowOpen(config);
-  const divisionRule = getEnabledDivisionRule(config, input.division);
-
-  const [draftCountRow] = await db
+  newDrafts = 1,
+): Promise<void> {
+  const [draftCountRow] = await client
     .select({ count: sql<number>`count(*)::int` })
     .from(teams)
     .where(and(eq(teams.captainUserId, userId), eq(teams.status, 'DRAFT')));
 
-  if ((draftCountRow?.count ?? 0) >= MAX_DRAFTS_PER_USER) {
+  if ((draftCountRow?.count ?? 0) + newDrafts > MAX_DRAFTS_PER_USER) {
     throw new ConflictError(
       `Maximum limit of ${MAX_DRAFTS_PER_USER} draft teams reached`,
       [
@@ -472,35 +490,24 @@ export async function createTeam(
       'MAX_DRAFTS_REACHED',
     );
   }
+}
 
-  await assertTeamNameAvailable(db, {
-    editionYear: config.editionYear,
-    division: input.division,
-    teamName: input.teamName,
-  });
+async function insertDraftTeam(
+  client: TeamsDbClient,
+  values: NewTeam & { editionYear: number },
+): Promise<TeamWithDetails> {
+  await assertTeamNameAvailable(client, values);
 
   let createdTeam: Team | undefined;
   try {
-    [createdTeam] = await db
+    [createdTeam] = await client
       .insert(teams)
-      .values({
-        editionYear: config.editionYear,
-        captainUserId: userId,
-        division: input.division,
-        teamName: input.teamName,
-        organizationName: input.organizationName,
-        captainName: input.captainName,
-        captainEmail: input.captainEmail,
-        captainPhone: input.captainPhone,
-        viceCaptainPhone: input.viceCaptainPhone ?? null,
-        status: 'DRAFT',
-        feeAmountLkr: divisionRule.feeAmountLkr,
-      })
+      .values({ ...values, status: 'DRAFT' })
       .returning();
   } catch (error) {
     if (isUniqueViolation(error)) {
       throw new ConflictError(
-        `Team name "${input.teamName}" is already taken in this division`,
+        `Team name "${values.teamName}" is already taken in this division`,
         [
           {
             field: 'teamName',
@@ -523,6 +530,224 @@ export async function createTeam(
     players: [],
     paymentSlips: [],
   };
+}
+
+async function getUser(client: TeamsDbClient, userId: string): Promise<User> {
+  const [user] = await client.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!user) {
+    throw new NotFoundError('User not found');
+  }
+  return user;
+}
+
+/** Sums the non-rejected slips of a plan, counting a slip shared by several of its teams once. */
+async function getPlanPaidLkr(client: TeamsDbClient, registrationGroupId: string): Promise<number> {
+  const planTeams = await client
+    .select({ id: teams.id })
+    .from(teams)
+    .where(eq(teams.registrationGroupId, registrationGroupId));
+  const slips = await client
+    .select()
+    .from(paymentSlips)
+    .where(
+      and(
+        inArray(
+          paymentSlips.teamId,
+          planTeams.map((team) => team.id),
+        ),
+        ne(paymentSlips.status, 'REJECTED'),
+      ),
+    );
+
+  const amountByFile = new Map(slips.map((slip) => [slip.fileKey, slip.paidAmountLkr]));
+  return [...amountByFile.values()].reduce((sum, amount) => sum + amount, 0);
+}
+
+/**
+ * Creates a new DRAFT team after validating active registration window, division status, draft cap, and team name uniqueness.
+ * Company teams go through registration plans unless the account is a higher-tier partner.
+ */
+export async function createTeam(
+  userId: string,
+  input: CreateTeamBody,
+  role: UserRole = 'CAPTAIN',
+): Promise<TeamWithDetails> {
+  const config = await getActiveEventConfig(db);
+  assertRegistrationWindowOpen(config);
+  const divisionRule = getEnabledDivisionRule(config, input.division);
+
+  if (role !== 'ADMIN') {
+    const user = await getUser(db, userId);
+    if (COMPANY_DIVISIONS.includes(input.division)) {
+      if (!user.isPartner) {
+        throw new ForbiddenError(
+          'Company teams must be registered through a registration plan',
+          'PLAN_REQUIRED',
+        );
+      }
+    } else if (user.organizationType === 'INDUSTRY') {
+      throw new ForbiddenError(
+        'Company accounts cannot register university teams',
+        'DIVISION_NOT_ALLOWED',
+      );
+    }
+  }
+
+  await assertDraftCapacity(db, userId);
+
+  return insertDraftTeam(db, {
+    ...input,
+    editionYear: config.editionYear,
+    captainUserId: userId,
+    feeAmountLkr: divisionRule.feeAmountLkr,
+  });
+}
+
+/**
+ * Registers a company on a plan, or upgrades it: the account's active company teams plus the new ones must match the plan.
+ * Payments already made carry over, so an upgrade only costs the difference.
+ */
+export async function createPlanRegistration(
+  userId: string,
+  input: CreatePlanRegistrationBody,
+): Promise<PlanRegistration> {
+  const plan = REGISTRATION_PLANS.find((entry) => entry.code === input.plan)!;
+
+  return withTransaction(async (tx) => {
+    const user = await getUser(tx, userId);
+    if (user.organizationType !== 'INDUSTRY') {
+      throw new ForbiddenError(
+        'Registration plans are only available to company accounts',
+        'COMPANY_ACCOUNT_REQUIRED',
+      );
+    }
+    if (user.isPartner) {
+      throw new ForbiddenError(
+        'Partner accounts register their teams individually',
+        'PARTNER_ACCOUNT',
+      );
+    }
+
+    const config = await getActiveEventConfig(tx);
+    assertRegistrationWindowOpen(config);
+    for (const team of input.teams) {
+      getEnabledDivisionRule(config, team.division);
+    }
+
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`registration-plan:${companyKey(user)}`}))`,
+    );
+
+    const activeTeams = await tx
+      .select()
+      .from(teams)
+      .where(
+        and(
+          eq(teams.editionYear, config.editionYear),
+          inArray(teams.division, COMPANY_DIVISIONS),
+          notInArray(teams.status, ['WITHDRAWN', 'REJECTED']),
+        ),
+      );
+    const ownTeams = activeTeams.filter((team) => team.captainUserId === userId);
+    const otherCaptainIds = activeTeams
+      .map((team) => team.captainUserId)
+      .filter((captainId) => captainId !== userId);
+
+    const otherCaptains =
+      otherCaptainIds.length > 0
+        ? await tx.select().from(users).where(inArray(users.id, otherCaptainIds))
+        : [];
+    if (otherCaptains.some((captain) => isSameCompany(user, captain))) {
+      throw new ConflictError(
+        'Another account from your company has already registered teams',
+        [{ field: 'plan', issue: 'COMPANY_ALREADY_REGISTERED' }],
+        'COMPANY_ALREADY_REGISTERED',
+      );
+    }
+
+    const allDivisions = [...ownTeams, ...input.teams].map((team) => team.division);
+    const mensTeams = allDivisions.filter((division) => division === 'MENS_INDUSTRY').length;
+    const womensTeams = allDivisions.length - mensTeams;
+    if (mensTeams !== plan.mensTeams || womensTeams !== plan.womensTeams) {
+      throw new ValidationError('Teams do not match the selected registration plan', [
+        {
+          field: 'teams',
+          issue: 'PLAN_TEAMS_MISMATCH',
+          message: `${plan.code} requires ${plan.mensTeams} men's and ${plan.womensTeams} women's team(s), but you would have ${mensTeams} and ${womensTeams} including teams already registered`,
+        },
+      ]);
+    }
+
+    await assertDraftCapacity(tx, userId, input.teams.length);
+
+    const registrationGroupId =
+      ownTeams.find((team) => team.registrationGroupId)?.registrationGroupId ?? randomUUID();
+    const fees = splitPlanFee(plan.totalFeeLkr, allDivisions.length);
+    const planValues = {
+      registrationGroupId,
+      registrationPlan: plan.code,
+      planTotalLkr: plan.totalFeeLkr,
+    };
+
+    for (const [index, team] of ownTeams.entries()) {
+      await tx
+        .update(teams)
+        .set({ ...planValues, feeAmountLkr: fees[index]!, updatedAt: new Date() })
+        .where(eq(teams.id, team.id));
+    }
+
+    // Sequential so the name check also catches duplicates within this request.
+    const newTeamIds: string[] = [];
+    for (const [index, team] of input.teams.entries()) {
+      const createdTeam = await insertDraftTeam(tx, {
+        ...team,
+        ...planValues,
+        organizationName: input.organizationName,
+        editionYear: config.editionYear,
+        captainUserId: userId,
+        feeAmountLkr: fees[ownTeams.length + index]!,
+      });
+      newTeamIds.push(createdTeam.id);
+    }
+
+    if (ownTeams.length > 0) {
+      const existingSlips = await tx
+        .select()
+        .from(paymentSlips)
+        .where(
+          and(
+            inArray(
+              paymentSlips.teamId,
+              ownTeams.map((team) => team.id),
+            ),
+            ne(paymentSlips.status, 'REJECTED'),
+          ),
+        );
+      const uniqueSlips = [...new Map(existingSlips.map((slip) => [slip.fileKey, slip])).values()];
+      const carriedSlips = newTeamIds.flatMap((teamId) =>
+        uniqueSlips.map(({ id: _id, ...slip }) => ({ ...slip, teamId })),
+      );
+      if (carriedSlips.length > 0) {
+        await tx.insert(paymentSlips).values(carriedSlips);
+      }
+    }
+
+    const planTeams: TeamWithDetails[] = [];
+    for (const teamId of [...ownTeams.map((team) => team.id), ...newTeamIds]) {
+      planTeams.push(await loadTeamDetails(teamId, tx));
+    }
+
+    return {
+      registrationGroupId,
+      plan: plan.code,
+      totalFeeLkr: plan.totalFeeLkr,
+      amountDueLkr: Math.max(
+        0,
+        plan.totalFeeLkr - (await getPlanPaidLkr(tx, registrationGroupId)),
+      ),
+      teams: planTeams,
+    };
+  });
 }
 
 /**
@@ -768,6 +993,19 @@ export async function submitTeam(
           },
         ],
       );
+    }
+
+    if (team.registrationGroupId && team.planTotalLkr !== null) {
+      const paidLkr = await getPlanPaidLkr(tx, team.registrationGroupId);
+      if (paidLkr < team.planTotalLkr) {
+        throw new ValidationError('Payment slips do not cover the full plan price', [
+          {
+            field: 'paymentSlips',
+            issue: 'PLAN_PAYMENT_INCOMPLETE',
+            message: `LKR ${paidLkr} of LKR ${team.planTotalLkr} paid`,
+          },
+        ]);
+      }
     }
 
     const [capacityRow] = await tx

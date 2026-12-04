@@ -5,6 +5,7 @@ import { created, success } from '../../lib/response.js';
 import {
   attachSlipMetadataSchema,
   attachSlipSchema,
+  type CreatePlanRegistrationBody,
   type CreateTeamBody,
   type PresignSlipBody,
   type PutPlayersBody,
@@ -19,6 +20,7 @@ import {
   presignPaymentSlip,
 } from './slips.service.js';
 import {
+  createPlanRegistration,
   createTeam,
   getTeamById,
   listMyTeams,
@@ -72,8 +74,17 @@ export async function createTeamHandler(
   reply: FastifyReply,
 ): Promise<FastifyReply> {
   const actor = extractTeamActor(request);
-  const team = await createTeam(actor.userId, request.body);
+  const team = await createTeam(actor.userId, request.body, actor.role);
   return created(reply, team);
+}
+
+export async function createPlanRegistrationHandler(
+  request: FastifyRequest<{ Body: CreatePlanRegistrationBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractTeamActor(request);
+  const registration = await createPlanRegistration(actor.userId, request.body);
+  return created(reply, registration);
 }
 
 export async function getTeamByIdHandler(

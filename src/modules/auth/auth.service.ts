@@ -21,6 +21,7 @@ export interface PublicUser {
   phone: string;
   organizationType: User['organizationType'];
   organizationName: string;
+  isPartner: boolean;
   role: User['role'];
   emailVerifiedAt: Date | null;
   lastLoginAt: Date | null;
@@ -46,6 +47,7 @@ function toPublicUser(user: User): PublicUser {
     phone: user.phone,
     organizationType: user.organizationType,
     organizationName: user.organizationName,
+    isPartner: user.isPartner,
     role: user.role,
     emailVerifiedAt: user.emailVerifiedAt,
     lastLoginAt: user.lastLoginAt,

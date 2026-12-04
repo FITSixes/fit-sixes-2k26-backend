@@ -68,6 +68,7 @@ const SNAKE_TO_CAMEL: Record<string, string> = {
   how_to_register_md: 'howToRegisterMd',
   updated_by: 'updatedBy',
   registration_code: 'registrationCode',
+  registration_group_id: 'registrationGroupId',
   captain_user_id: 'captainUserId',
   division: 'division',
   team_name: 'teamName',
@@ -201,6 +202,11 @@ function matchesClause(
     const ref = resolveColRef(isNullMatch[1]);
     const val = readColumnValue(row, ref, isJoined);
     return val === null || val === undefined;
+  }
+
+  const notInMatch = clause.match(/^(.+?)\s+not\s+in\s*\((.+)\)$/i);
+  if (notInMatch?.[1] && notInMatch[2]) {
+    return !matchesClause(row, `${notInMatch[1]} in (${notInMatch[2]})`, params, isJoined);
   }
 
   const inMatch = clause.match(/^(.+?)\s+in\s*\((.+)\)$/i);
@@ -383,6 +389,7 @@ function createInitialStore(): TeamsStore {
         phone: '+94770000001',
         organizationType: 'INTERNAL',
         organizationName: 'FIT Committee',
+        isPartner: true,
         role: 'ADMIN',
         emailVerifiedAt: now,
         isActive: true,
@@ -398,6 +405,7 @@ function createInitialStore(): TeamsStore {
         phone: '+94770000002',
         organizationType: 'INTERNAL',
         organizationName: 'FIT Committee',
+        isPartner: true,
         role: 'REVIEWER',
         emailVerifiedAt: now,
         isActive: true,
@@ -413,6 +421,7 @@ function createInitialStore(): TeamsStore {
         phone: '+94771111111',
         organizationType: 'INDUSTRY',
         organizationName: 'Acme Tech',
+        isPartner: true,
         role: 'CAPTAIN',
         emailVerifiedAt: now,
         isActive: true,
@@ -428,6 +437,7 @@ function createInitialStore(): TeamsStore {
         phone: '+94772222222',
         organizationType: 'INDUSTRY',
         organizationName: 'Beta Corp',
+        isPartner: true,
         role: 'CAPTAIN',
         emailVerifiedAt: now,
         isActive: true,
@@ -443,6 +453,7 @@ function createInitialStore(): TeamsStore {
         phone: '+94773333333',
         organizationType: 'INDUSTRY',
         organizationName: 'Gamma Ltd',
+        isPartner: true,
         role: 'CAPTAIN',
         emailVerifiedAt: null,
         isActive: true,
@@ -458,6 +469,7 @@ function createInitialStore(): TeamsStore {
         phone: '+94774444444',
         organizationType: 'INTERNAL',
         organizationName: 'FIT Committee',
+        isPartner: true,
         role: 'SCORER',
         emailVerifiedAt: now,
         isActive: true,
@@ -1132,6 +1144,7 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     });
 
     // Same player ID IS allowed in a different division (MENS_UNIVERSITY)
+    mockStore.users.find((user) => user.id === CAPTAIN_2_ID)!.organizationType = 'UNIVERSITY';
     const t3Res = await app.inject({
       method: 'POST',
       url: '/api/v1/teams',
@@ -1724,5 +1737,201 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     });
     expect(adminWithdrawApproved.statusCode).toBe(200);
     expect(adminWithdrawApproved.json().data.status).toBe('WITHDRAWN');
+  });
+
+  describe('registration plans', () => {
+    beforeEach(() => {
+      mockStore.users.forEach((user) => (user.isPartner = false));
+    });
+
+    // Looked up every time: a rolled-back mock transaction replaces the stored rows.
+    const setUser = (id: string, changes: Partial<User>) =>
+      Object.assign(mockStore.users.find((user) => user.id === id)!, changes);
+
+    const planTeam = (division: string, teamName: string) => ({
+      division,
+      teamName,
+      captainName: 'Plan Captain',
+      captainEmail: 'captain@acme.lk',
+      captainPhone: '+94771111111',
+    });
+
+    async function createPlan(
+      plan: string,
+      planTeams: ReturnType<typeof planTeam>[],
+      userId = CAPTAIN_1_ID,
+      emailVerified = true,
+    ) {
+      const { authorization } = await createBearerAuthHeader({ userId, emailVerified });
+      return app.inject({
+        method: 'POST',
+        url: '/api/v1/teams/plans',
+        headers: { authorization },
+        payload: { plan, organizationName: 'Acme Tech', teams: planTeams },
+      });
+    }
+
+    const comboTeams = [
+      planTeam('MENS_INDUSTRY', 'Acme Men'),
+      planTeam('WOMENS_INDUSTRY', 'Acme Women'),
+    ];
+
+    it('lists the plans publicly', async () => {
+      const res = await app.inject({ method: 'GET', url: '/api/v1/public/how-to-register' });
+      const plans = res.json().data.registrationPlans;
+      expect(Object.fromEntries(plans.map((p: { code: string; totalFeeLkr: number }) => [p.code, p.totalFeeLkr]))).toEqual({
+        SINGLE_MENS: 30000,
+        SINGLE_WOMENS: 30000,
+        COMBO: 50000,
+        MENS_2: 80000,
+        WOMENS_2: 80000,
+        MENS_2_WOMENS_1: 100000,
+        MENS_1_WOMENS_2: 100000,
+        MENS_2_WOMENS_2: 100000,
+      });
+    });
+
+    async function pay(teamId: string, paidAmountLkr: number) {
+      const stagingKey = `staging/slips/${randomUUID()}.jpg`;
+      mockStagingBlobs.set(stagingKey, await createSampleJpegBuffer());
+      const { authorization } = await createBearerAuthHeader({ userId: CAPTAIN_1_ID });
+      return app.inject({
+        method: 'POST',
+        url: `/api/v1/teams/${teamId}/payment-slips`,
+        headers: { authorization },
+        payload: {
+          stagingKey,
+          bankName: 'Bank of Ceylon',
+          paymentMethod: 'BANK_TRANSFER',
+          referenceNumber: 'PLAN-1',
+          paidAmountLkr,
+          paidAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    async function submit(teamId: string, idPrefix: string) {
+      const { authorization } = await createBearerAuthHeader({ userId: CAPTAIN_1_ID });
+      const squad = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/teams/${teamId}/players`,
+        headers: { authorization },
+        payload: { players: buildValidPlayers(idPrefix) },
+      });
+      expect(squad.statusCode).toBe(200);
+      return app.inject({
+        method: 'POST',
+        url: `/api/v1/teams/${teamId}/submit`,
+        headers: { authorization },
+      });
+    }
+
+    it('creates a combo, and one full payment covers both teams', async () => {
+      const res = await createPlan('COMBO', comboTeams);
+      expect(res.statusCode).toBe(201);
+      const { data } = res.json();
+      expect(data).toMatchObject({ plan: 'COMBO', totalFeeLkr: 50000, amountDueLkr: 50000 });
+      expect(data.teams.map((t: Team) => t.feeAmountLkr)).toEqual([25000, 25000]);
+
+      expect((await pay(data.teams[0].id, 50000)).statusCode).toBe(201);
+      expect((await submit(data.teams[0].id, '19990000000')).statusCode).toBe(200);
+      expect((await submit(data.teams[1].id, '19980000000')).statusCode).toBe(200);
+    });
+
+    it('blocks submission until the full plan price is paid', async () => {
+      const { data } = (await createPlan('COMBO', comboTeams)).json();
+      await pay(data.teams[0].id, 30000);
+      const short = await submit(data.teams[1].id, '19990000000');
+      expect(short.statusCode).toBe(400);
+      expect(short.json().error.details[0].issue).toBe('PLAN_PAYMENT_INCOMPLETE');
+
+      await pay(data.teams[1].id, 20000);
+      expect((await submit(data.teams[1].id, '19990000000')).statusCode).toBe(200);
+    });
+
+    it('upgrades an approved single team to a combo for the difference', async () => {
+      const single = (await createPlan('SINGLE_MENS', [comboTeams[0]!])).json().data;
+      await pay(single.teams[0].id, 30000);
+      mockStore.teams[0]!.status = 'APPROVED';
+
+      const res = await createPlan('COMBO', [comboTeams[1]!]);
+      expect(res.statusCode).toBe(201);
+      const { data } = res.json();
+      expect(data).toMatchObject({
+        registrationGroupId: single.registrationGroupId,
+        totalFeeLkr: 50000,
+        amountDueLkr: 20000,
+      });
+      expect(data.teams).toHaveLength(2);
+      expect(mockStore.teams[0]).toMatchObject({ status: 'APPROVED', planTotalLkr: 50000 });
+
+      const womens = data.teams[1].id;
+      expect((await submit(womens, '19990000000')).statusCode).toBe(400);
+      await pay(womens, 20000);
+      expect((await submit(womens, '19990000000')).statusCode).toBe(200);
+    });
+
+    it('splits an uneven total without losing rupees', async () => {
+      const res = await createPlan('MENS_2_WOMENS_1', [
+        ...comboTeams,
+        planTeam('MENS_INDUSTRY', 'Acme Men B'),
+      ]);
+      const fees = res.json().data.teams.map((t: Team) => t.feeAmountLkr);
+      expect(fees).toEqual([33334, 33333, 33333]);
+    });
+
+    it('rejects mismatched teams, and creates nothing when a team name is duplicated', async () => {
+      const mismatch = await createPlan('COMBO', [comboTeams[0]!]);
+      expect(mismatch.statusCode).toBe(400);
+      expect(mismatch.json().error.details[0].issue).toBe('PLAN_TEAMS_MISMATCH');
+
+      const duplicate = await createPlan('MENS_2', [comboTeams[0]!, comboTeams[0]!]);
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error.code).toBe('DUPLICATE_TEAM_NAME');
+      expect(mockStore.teams).toHaveLength(0);
+    });
+
+    it('shares one registration between colleagues but not between companies', async () => {
+      await createPlan('COMBO', comboTeams);
+      const otherTeam = [planTeam('MENS_INDUSTRY', 'Other Men')];
+
+      setUser(CAPTAIN_2_ID, { email: 'colleague@acme.lk' });
+      const colleague = await createPlan('SINGLE_MENS', otherTeam, CAPTAIN_2_ID);
+      expect(colleague.statusCode).toBe(409);
+      expect(colleague.json().error.code).toBe('COMPANY_ALREADY_REGISTERED');
+
+      setUser(CAPTAIN_2_ID, { email: 'someone@gmail.com', organizationName: ' ACME  tech ' });
+      expect((await createPlan('SINGLE_MENS', otherTeam, CAPTAIN_2_ID)).statusCode).toBe(409);
+
+      setUser(CAPTAIN_2_ID, { organizationName: 'Beta Corp' });
+      expect((await createPlan('SINGLE_MENS', otherTeam, CAPTAIN_2_ID)).statusCode).toBe(201);
+    });
+
+    it('limits plans to verified, non-partner company accounts', async () => {
+      const unverified = await createPlan('COMBO', comboTeams, CAPTAIN_1_ID, false);
+      expect(unverified.json().error.code).toBe('EMAIL_NOT_VERIFIED');
+
+      setUser(CAPTAIN_1_ID, { isPartner: true });
+      expect((await createPlan('COMBO', comboTeams)).json().error.code).toBe('PARTNER_ACCOUNT');
+
+      setUser(CAPTAIN_1_ID, { isPartner: false, organizationType: 'UNIVERSITY' });
+      expect((await createPlan('COMBO', comboTeams)).json().error.code).toBe(
+        'COMPANY_ACCOUNT_REQUIRED',
+      );
+    });
+
+    it('stops company accounts adding single teams outside a plan', async () => {
+      const { authorization } = await createBearerAuthHeader({ userId: CAPTAIN_1_ID });
+      const addTeam = (division: string) =>
+        app.inject({
+          method: 'POST',
+          url: '/api/v1/teams',
+          headers: { authorization },
+          payload: { ...planTeam(division, 'Solo Team'), organizationName: 'Acme Tech' },
+        });
+
+      expect((await addTeam('MENS_INDUSTRY')).json().error.code).toBe('PLAN_REQUIRED');
+      expect((await addTeam('MENS_UNIVERSITY')).json().error.code).toBe('DIVISION_NOT_ALLOWED');
+    });
   });
 });

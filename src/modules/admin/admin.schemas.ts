@@ -212,6 +212,10 @@ export const createAnnouncementSchema = z.object({
 
 export const updateAnnouncementSchema = createAnnouncementSchema.partial();
 
+export const updateUserPartnerSchema = z.object({
+  isPartner: z.boolean(),
+});
+
 export const updateUserRoleSchema = z.object({
   role: z.enum(USER_ROLES),
 });
@@ -381,6 +385,7 @@ export type UpdateMediaBody = z.infer<typeof updateMediaSchema>;
 export type UpdateStatBody = z.infer<typeof updateStatSchema>;
 export type CreateAnnouncementBody = z.infer<typeof createAnnouncementSchema>;
 export type UpdateAnnouncementBody = z.infer<typeof updateAnnouncementSchema>;
+export type UpdateUserPartnerBody = z.infer<typeof updateUserPartnerSchema>;
 export type UpdateUserRoleBody = z.infer<typeof updateUserRoleSchema>;
 export type AuditLogsQuery = z.infer<typeof auditLogsQuerySchema>;
 export type TeamIdParams = z.infer<typeof teamIdParamsSchema>;
