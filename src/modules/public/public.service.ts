@@ -16,6 +16,7 @@ import {
   type MediaAsset,
   type Partner,
   type SiteStat,
+  type Team,
   type Winner,
 } from '../../db/schema/index.js';
 import { NotFoundError } from '../../lib/errors.js';
@@ -48,8 +49,22 @@ export interface PublicEventConfig {
   contactEmail: string | null;
   contactPhone: string | null;
   divisionsConfig: DivisionsConfig;
+  teamCounts: PublicTeamCounts;
   updatedAt: string;
 }
+
+export interface PublicDivisionTeamCount {
+  /** Team limit set by the admin in Event Config. */
+  maxTeams: number;
+  /** Submitted (awaiting review) plus approved teams. These are the teams that use up a spot. */
+  registeredTeams: number;
+  approvedTeams: number;
+  pendingTeams: number;
+  spotsLeft: number;
+  isFull: boolean;
+}
+
+export type PublicTeamCounts = Partial<Record<Team['division'], PublicDivisionTeamCount>>;
 
 export interface PublicHowToRegisterStep {
   stepNumber: number;
@@ -74,6 +89,7 @@ export interface PublicHowToRegister {
   registrationCloseAt: string | null;
   squadLockAt: string | null;
   divisionsConfig: DivisionsConfig;
+  teamCounts: PublicTeamCounts;
   registrationPlans: readonly RegistrationPlan[];
   steps: PublicHowToRegisterStep[];
   bankDetails: PublicBankDetails | null;
@@ -199,7 +215,54 @@ function toIsoOrNull(date: Date | null | undefined): string | null {
   return date ? date.toISOString() : null;
 }
 
-function mapToPublicEventConfig(config: EventConfig, now: Date = new Date()): PublicEventConfig {
+/**
+ * Counts teams that hold a spot (submitted or approved) in each configured division,
+ * using the same rule that is enforced when a team is submitted.
+ */
+export async function getTeamCounts(
+  config: Pick<EventConfig, 'editionYear' | 'divisionsConfig'>,
+): Promise<PublicTeamCounts> {
+  const rows = await db
+    .select({ division: teams.division, status: teams.status })
+    .from(teams)
+    .where(
+      and(
+        eq(teams.editionYear, config.editionYear),
+        inArray(teams.status, ['APPROVED', 'PENDING_VERIFICATION']),
+      ),
+    );
+
+  const counts: PublicTeamCounts = {};
+  for (const [division, rule] of Object.entries(config.divisionsConfig ?? {}) as [
+    Team['division'],
+    DivisionsConfig[Team['division']],
+  ][]) {
+    if (!rule) continue;
+    const divisionRows = rows.filter(
+      (row) =>
+        row.division === division &&
+        (row.status === 'APPROVED' || row.status === 'PENDING_VERIFICATION'),
+    );
+    const approvedTeams = divisionRows.filter((row) => row.status === 'APPROVED').length;
+    const registeredTeams = divisionRows.length;
+    const spotsLeft = Math.max(rule.maxTeams - registeredTeams, 0);
+    counts[division] = {
+      maxTeams: rule.maxTeams,
+      registeredTeams,
+      approvedTeams,
+      pendingTeams: registeredTeams - approvedTeams,
+      spotsLeft,
+      isFull: spotsLeft === 0,
+    };
+  }
+  return counts;
+}
+
+function mapToPublicEventConfig(
+  config: EventConfig,
+  teamCounts: PublicTeamCounts,
+  now: Date = new Date(),
+): PublicEventConfig {
   return {
     id: config.id,
     editionYear: config.editionYear,
@@ -220,6 +283,7 @@ function mapToPublicEventConfig(config: EventConfig, now: Date = new Date()): Pu
     contactEmail: config.contactEmail,
     contactPhone: config.contactPhone,
     divisionsConfig: config.divisionsConfig,
+    teamCounts,
     updatedAt: config.updatedAt.toISOString(),
   };
 }
@@ -431,16 +495,17 @@ export async function getLandingData(): Promise<PublicLandingPayload> {
     throw new NotFoundError('Active event configuration not found');
   }
 
-  const resolvedStats = await Promise.all(
-    statRows.map((stat) => mapToPublicStat(stat, activeConfig.editionYear)),
-  );
+  const [resolvedStats, teamCounts] = await Promise.all([
+    Promise.all(statRows.map((stat) => mapToPublicStat(stat, activeConfig.editionYear))),
+    getTeamCounts(activeConfig),
+  ]);
   const { gallery, ringPhotos } = buildMediaCollections(mediaRows);
   const activePartners = partnerRows.filter(
     (partner) => partner.editionYear === activeConfig.partnerDisplayYear,
   );
 
   return {
-    eventConfig: mapToPublicEventConfig(activeConfig, now),
+    eventConfig: mapToPublicEventConfig(activeConfig, teamCounts, now),
     stats: resolvedStats,
     gallery,
     ringPhotos,
@@ -455,7 +520,7 @@ export async function getLandingData(): Promise<PublicLandingPayload> {
  */
 export async function getEventConfig(): Promise<PublicEventConfig> {
   const activeConfig = await getActiveEventConfigRow();
-  return mapToPublicEventConfig(activeConfig);
+  return mapToPublicEventConfig(activeConfig, await getTeamCounts(activeConfig));
 }
 
 const DEFAULT_HOW_TO_REGISTER_STEPS: PublicHowToRegisterStep[] = [
@@ -525,6 +590,7 @@ export async function getHowToRegister(): Promise<PublicHowToRegister> {
     registrationCloseAt: toIsoOrNull(activeConfig.registrationCloseAt),
     squadLockAt: toIsoOrNull(activeConfig.squadLockAt),
     divisionsConfig: activeConfig.divisionsConfig,
+    teamCounts: await getTeamCounts(activeConfig),
     registrationPlans: REGISTRATION_PLANS,
     steps: DEFAULT_HOW_TO_REGISTER_STEPS,
     bankDetails: OFFICIAL_BANK_DETAILS,

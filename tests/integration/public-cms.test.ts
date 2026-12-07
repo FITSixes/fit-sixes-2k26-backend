@@ -8,6 +8,7 @@ import {
   mediaAssets,
   partners,
   siteStats,
+  teams,
   winners,
   type Announcement,
   type DivisionsConfig,
@@ -25,8 +26,14 @@ interface QueryLogEntry {
   offset?: number;
 }
 
+interface MockTeamRow {
+  division: 'MENS_INDUSTRY' | 'WOMENS_INDUSTRY' | 'MENS_UNIVERSITY' | 'WOMENS_UNIVERSITY';
+  status: string;
+}
+
 interface MockTableState {
   eventConfigs: EventConfig[];
+  teams?: MockTeamRow[];
   siteStats: SiteStat[];
   mediaAssets: MediaAsset[];
   winners: Winner[];
@@ -45,6 +52,7 @@ function getRowsForTable(table: unknown): unknown[] {
   if (table === winners) return mockState.winners;
   if (table === partners) return mockState.partners;
   if (table === announcements) return mockState.announcements;
+  if (table === teams) return mockState.teams ?? [];
   return [];
 }
 
@@ -424,8 +432,8 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
       expect(body.meta.requestId).toBe(response.headers['x-request-id']);
       expect(typeof body.meta.timestamp).toBe('string');
 
-      // 6 parallel queries executed
-      expect(queryLog).toHaveLength(6);
+      // 6 parallel queries plus the team-count query
+      expect(queryLog).toHaveLength(7);
 
       // Event config + registrationOpen + internal updatedBy omitted
       expect(body.data.eventConfig).toMatchObject({
@@ -560,6 +568,58 @@ describe('Public CMS endpoints (/api/v1/public/*)', () => {
         contactPhone: '+94770000000',
         divisionsConfig: sampleDivisionsConfig,
       });
+    });
+  });
+
+  describe('public team counts', () => {
+    beforeEach(() => {
+      mockState.eventConfigs[0]!.divisionsConfig = {
+        MENS_INDUSTRY: { ...sampleDivisionsConfig.MENS_INDUSTRY!, maxTeams: 3 },
+        WOMENS_INDUSTRY: sampleDivisionsConfig.WOMENS_INDUSTRY!,
+      };
+      mockState.teams = [
+        { division: 'MENS_INDUSTRY', status: 'APPROVED' },
+        { division: 'MENS_INDUSTRY', status: 'PENDING_VERIFICATION' },
+        { division: 'MENS_INDUSTRY', status: 'PENDING_VERIFICATION' },
+        { division: 'MENS_INDUSTRY', status: 'DRAFT' },
+        { division: 'WOMENS_INDUSTRY', status: 'APPROVED' },
+        { division: 'WOMENS_INDUSTRY', status: 'REJECTED' },
+        { division: 'MENS_UNIVERSITY', status: 'APPROVED' },
+      ];
+    });
+
+    const expectedCounts = {
+      MENS_INDUSTRY: {
+        maxTeams: 3,
+        registeredTeams: 3,
+        approvedTeams: 1,
+        pendingTeams: 2,
+        spotsLeft: 0,
+        isFull: true,
+      },
+      WOMENS_INDUSTRY: {
+        maxTeams: 16,
+        registeredTeams: 1,
+        approvedTeams: 1,
+        pendingTeams: 0,
+        spotsLeft: 15,
+        isFull: false,
+      },
+    };
+
+    it('counts submitted and approved teams per configured division on how-to-register', async () => {
+      const response = await app.inject({ method: 'GET', url: '/api/v1/public/how-to-register' });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.teamCounts).toEqual(expectedCounts);
+    });
+
+    it('includes the same counts on event-config and landing', async () => {
+      const config = await app.inject({ method: 'GET', url: '/api/v1/public/event-config' });
+      expect(config.json().data.teamCounts).toEqual(expectedCounts);
+
+      const landing = await app.inject({ method: 'GET', url: '/api/v1/public/landing' });
+      expect(landing.json().data.eventConfig.teamCounts).toEqual(expectedCounts);
     });
   });
 
