@@ -665,6 +665,21 @@ export async function createPlanRegistration(
       );
     }
 
+    const hasBronze = ownTeams.some(
+      (team) =>
+        REGISTRATION_PLANS.find((entry) => entry.code === team.registrationPlan)
+          ?.includesBronzePartnership,
+    );
+    if (hasBronze && !plan.includesBronzePartnership) {
+      throw new ValidationError('Your registration already includes a Bronze Partnership', [
+        {
+          field: 'plan',
+          issue: 'BRONZE_PLAN_REQUIRED',
+          message: 'Choose a plan that includes the Bronze Partnership',
+        },
+      ]);
+    }
+
     const allDivisions = [...ownTeams, ...input.teams].map((team) => team.division);
     const mensTeams = allDivisions.filter((division) => division === 'MENS_INDUSTRY').length;
     const womensTeams = allDivisions.length - mensTeams;

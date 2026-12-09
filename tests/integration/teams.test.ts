@@ -1789,6 +1789,23 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
         MENS_2_WOMENS_1: 75000,
         MENS_1_WOMENS_2: 75000,
         MENS_2_WOMENS_2: 90000,
+        MENS_2_BRONZE: 80000,
+        WOMENS_2_BRONZE: 80000,
+        MENS_2_WOMENS_1_BRONZE: 100000,
+        MENS_1_WOMENS_2_BRONZE: 100000,
+        MENS_2_WOMENS_2_BRONZE: 100000,
+      });
+      expect(plans.find((p: { code: string }) => p.code === 'MENS_2_WOMENS_2_BRONZE')).toMatchObject({
+        label: "Two men's teams + two women's teams + Bronze Partnership",
+        teamFeeLkr: 50000,
+        partnerFeeLkr: 50000,
+        includesBronzePartnership: true,
+        freeTeams: 2,
+      });
+      expect(plans.find((p: { code: string }) => p.code === 'MENS_2')).toMatchObject({
+        partnerFeeLkr: 0,
+        includesBronzePartnership: false,
+        freeTeams: 0,
       });
     });
 
@@ -1870,6 +1887,44 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       expect((await submit(womens, '19990000000')).statusCode).toBe(400);
       await pay(womens, 20000);
       expect((await submit(womens, '19990000000')).statusCode).toBe(200);
+    });
+
+    it('registers a Bronze plan at the partnership price and requires full payment', async () => {
+      const res = await createPlan('MENS_2_BRONZE', [
+        comboTeams[0]!,
+        planTeam('MENS_INDUSTRY', 'Acme Men B'),
+      ]);
+      expect(res.statusCode).toBe(201);
+      const { data } = res.json();
+      expect(data).toMatchObject({ plan: 'MENS_2_BRONZE', totalFeeLkr: 80000, amountDueLkr: 80000 });
+      expect(data.teams.map((t: Team) => t.feeAmountLkr)).toEqual([40000, 40000]);
+
+      await pay(data.teams[0].id, 55000);
+      const short = await submit(data.teams[0].id, '19990000000');
+      expect(short.statusCode).toBe(400);
+      expect(short.json().error.details[0].issue).toBe('PLAN_PAYMENT_INCOMPLETE');
+    });
+
+    it('upgrades from a plain plan to a Bronze plan for the difference', async () => {
+      const combo = (await createPlan('COMBO', comboTeams)).json().data;
+      await pay(combo.teams[0].id, 50000);
+
+      const res = await createPlan('MENS_2_WOMENS_1_BRONZE', [planTeam('MENS_INDUSTRY', 'Acme Men B')]);
+      expect(res.statusCode).toBe(201);
+      expect(res.json().data).toMatchObject({ totalFeeLkr: 100000, amountDueLkr: 50000 });
+    });
+
+    it('keeps the Bronze Partnership when a Bronze plan is upgraded', async () => {
+      await createPlan('MENS_2_BRONZE', [comboTeams[0]!, planTeam('MENS_INDUSTRY', 'Acme Men B')]);
+
+      const plain = await createPlan('MENS_2_WOMENS_1', [comboTeams[1]!]);
+      expect(plain.statusCode).toBe(400);
+      expect(plain.json().error.details[0].issue).toBe('BRONZE_PLAN_REQUIRED');
+      expect(mockStore.teams).toHaveLength(2);
+
+      const bronze = await createPlan('MENS_2_WOMENS_1_BRONZE', [comboTeams[1]!]);
+      expect(bronze.statusCode).toBe(201);
+      expect(bronze.json().data).toMatchObject({ totalFeeLkr: 100000, amountDueLkr: 100000 });
     });
 
     it('splits the plan total across its teams without losing rupees', async () => {
