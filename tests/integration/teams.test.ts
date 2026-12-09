@@ -23,6 +23,7 @@ import {
 } from '../../src/db/schema/index.js';
 import type * as storageServiceModule from '../../src/services/storage.service.js';
 import { createBearerAuthHeader } from '../helpers/auth.js';
+import { splitPlanFee } from '../../src/config/registration-plans.js';
 
 interface TeamsStore {
   announcements: Announcement[];
@@ -1783,11 +1784,11 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
         SINGLE_MENS: 30000,
         SINGLE_WOMENS: 30000,
         COMBO: 50000,
-        MENS_2: 80000,
-        WOMENS_2: 80000,
-        MENS_2_WOMENS_1: 100000,
-        MENS_1_WOMENS_2: 100000,
-        MENS_2_WOMENS_2: 100000,
+        MENS_2: 55000,
+        WOMENS_2: 55000,
+        MENS_2_WOMENS_1: 75000,
+        MENS_1_WOMENS_2: 75000,
+        MENS_2_WOMENS_2: 90000,
       });
     });
 
@@ -1871,13 +1872,26 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       expect((await submit(womens, '19990000000')).statusCode).toBe(200);
     });
 
-    it('splits an uneven total without losing rupees', async () => {
+    it('splits the plan total across its teams without losing rupees', async () => {
       const res = await createPlan('MENS_2_WOMENS_1', [
         ...comboTeams,
         planTeam('MENS_INDUSTRY', 'Acme Men B'),
       ]);
       const fees = res.json().data.teams.map((t: Team) => t.feeAmountLkr);
-      expect(fees).toEqual([33334, 33333, 33333]);
+      expect(fees).toEqual([25000, 25000, 25000]);
+      expect(splitPlanFee(100000, 3)).toEqual([33334, 33333, 33333]);
+    });
+
+    it('charges only the difference when a combo grows to two men and two women', async () => {
+      const combo = (await createPlan('COMBO', comboTeams)).json().data;
+      await pay(combo.teams[0].id, 50000);
+
+      const res = await createPlan('MENS_2_WOMENS_2', [
+        planTeam('MENS_INDUSTRY', 'Acme Men B'),
+        planTeam('WOMENS_INDUSTRY', 'Acme Women B'),
+      ]);
+      expect(res.statusCode).toBe(201);
+      expect(res.json().data).toMatchObject({ totalFeeLkr: 90000, amountDueLkr: 40000 });
     });
 
     it('rejects mismatched teams, and creates nothing when a team name is duplicated', async () => {
