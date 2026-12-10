@@ -92,17 +92,21 @@ export const createTeamSchema = z.object({
   viceCaptainPhone: optionalNullablePhoneField,
 });
 
+const planTeamSchema = createTeamSchema.omit({ organizationName: true }).extend({
+  division: z.enum(['MENS_INDUSTRY', 'WOMENS_INDUSTRY']),
+});
+
 export const createPlanRegistrationSchema = z.object({
   plan: z.enum(REGISTRATION_PLAN_CODES),
   organizationName: createTeamSchema.shape.organizationName,
-  teams: z
-    .array(
-      createTeamSchema.omit({ organizationName: true }).extend({
-        division: z.enum(['MENS_INDUSTRY', 'WOMENS_INDUSTRY']),
-      }),
-    )
-    .min(1)
-    .max(4),
+  teams: z.array(planTeamSchema).min(1).max(4),
+});
+
+/** Moves a registration to another plan: the teams it keeps plus the new ones must match the plan. */
+export const changePlanRegistrationSchema = z.object({
+  plan: z.enum(REGISTRATION_PLAN_CODES),
+  keepTeamIds: z.array(z.string().uuid()).max(4),
+  teams: z.array(planTeamSchema).max(4),
 });
 
 export const updateTeamSchema = z.object({
@@ -237,6 +241,7 @@ export type TeamIdParams = z.infer<typeof teamIdParamsSchema>;
 export type SlipIdParams = z.infer<typeof slipIdParamsSchema>;
 export type CreateTeamBody = z.infer<typeof createTeamSchema>;
 export type CreatePlanRegistrationBody = z.infer<typeof createPlanRegistrationSchema>;
+export type ChangePlanRegistrationBody = z.infer<typeof changePlanRegistrationSchema>;
 export type UpdateTeamBody = z.infer<typeof updateTeamSchema>;
 export type PlayerInput = z.infer<typeof playerInputSchema>;
 export type PutPlayersBody = z.infer<typeof putPlayersSchema>;
