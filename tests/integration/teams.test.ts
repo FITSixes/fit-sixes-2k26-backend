@@ -2002,5 +2002,189 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       expect((await addTeam('MENS_INDUSTRY')).json().error.code).toBe('PLAN_REQUIRED');
       expect((await addTeam('MENS_UNIVERSITY')).json().error.code).toBe('DIVISION_NOT_ALLOWED');
     });
+
+    describe('changing plan', () => {
+      // A fresh app, so the slip upload rate limit (10 an hour) is not used up by the tests above.
+      let sharedApp: FastifyInstance;
+      beforeAll(async () => {
+        sharedApp = app;
+        app = await buildApp();
+        await app.ready();
+      }, 20_000);
+      afterAll(async () => {
+        await app.close();
+        app = sharedApp;
+      });
+
+      async function changePlan(
+        plan: string,
+        keepTeamIds: string[],
+        newTeams: ReturnType<typeof planTeam>[] = [],
+        userId = CAPTAIN_1_ID,
+      ) {
+        const { authorization } = await createBearerAuthHeader({ userId });
+        return app.inject({
+          method: 'POST',
+          url: '/api/v1/teams/plans/change',
+          headers: { authorization },
+          payload: { plan, keepTeamIds, teams: newTeams },
+        });
+      }
+
+      const storedTeam = (id: string) => mockStore.teams.find((team) => team.id === id)!;
+      const slipsOf = (id: string) => mockStore.paymentSlips.filter((slip) => slip.teamId === id);
+
+      it('moves a paid single team to two teams with the Bronze Partnership for the difference', async () => {
+        const single = (await createPlan('SINGLE_MENS', [comboTeams[0]!])).json().data;
+        const mensId = single.teams[0].id;
+        await pay(mensId, 30000);
+        expect((await submit(mensId, '19990000000')).statusCode).toBe(200);
+
+        const res = await changePlan('MENS_2_BRONZE', [mensId], [
+          planTeam('MENS_INDUSTRY', 'Acme Men B'),
+        ]);
+        expect(res.statusCode).toBe(200);
+        const { data } = res.json();
+        expect(data).toMatchObject({
+          registrationGroupId: single.registrationGroupId,
+          plan: 'MENS_2_BRONZE',
+          totalFeeLkr: 80000,
+          amountDueLkr: 50000,
+          creditLkr: 0,
+          withdrawnTeamIds: [],
+        });
+        expect(storedTeam(mensId)).toMatchObject({
+          status: 'PENDING_VERIFICATION',
+          registrationPlan: 'MENS_2_BRONZE',
+          planTotalLkr: 80000,
+          feeAmountLkr: 40000,
+        });
+
+        const newId = data.teams[1].id;
+        expect(slipsOf(newId)).toHaveLength(1);
+        expect((await submit(newId, '19980000000')).statusCode).toBe(400);
+        await pay(newId, 50000);
+        expect((await submit(newId, '19980000000')).statusCode).toBe(200);
+      });
+
+      it('moves to a smaller plan, withdraws the team left out, and keeps its payment', async () => {
+        const plan = (
+          await createPlan('MENS_2_WOMENS_1', [...comboTeams, planTeam('MENS_INDUSTRY', 'Acme Men B')])
+        ).json().data;
+        const [mens, womens, mensB] = plan.teams.map((team: Team) => team.id);
+        await pay(mensB, 75000);
+
+        const res = await changePlan('COMBO', [mens, womens]);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().data).toMatchObject({
+          totalFeeLkr: 50000,
+          amountDueLkr: 0,
+          creditLkr: 25000,
+          withdrawnTeamIds: [mensB],
+        });
+        expect(storedTeam(mensB)).toMatchObject({
+          status: 'WITHDRAWN',
+          registrationGroupId: null,
+          registrationPlan: null,
+        });
+        expect(storedTeam(mens)).toMatchObject({ registrationPlan: 'COMBO', feeAmountLkr: 25000 });
+        expect(slipsOf(mens)).toHaveLength(1);
+        expect(slipsOf(womens)).toHaveLength(1);
+        expect((await submit(mens, '19990000000')).statusCode).toBe(200);
+        expect(
+          mockStore.auditLogs.some((log) => log.action === 'REGISTRATION_PLAN_CHANGED'),
+        ).toBe(true);
+      });
+
+      it("swaps a men's team for a women's team and carries the payment over", async () => {
+        const single = (await createPlan('SINGLE_MENS', [comboTeams[0]!])).json().data;
+        const mensId = single.teams[0].id;
+        await pay(mensId, 30000);
+
+        const res = await changePlan('SINGLE_WOMENS', [], [comboTeams[1]!]);
+        expect(res.statusCode).toBe(200);
+        const { data } = res.json();
+        expect(data).toMatchObject({ plan: 'SINGLE_WOMENS', amountDueLkr: 0, withdrawnTeamIds: [mensId] });
+
+        const womensId = data.teams[0].id;
+        expect(storedTeam(womensId)).toMatchObject({
+          division: 'WOMENS_INDUSTRY',
+          registrationGroupId: single.registrationGroupId,
+        });
+        expect(slipsOf(womensId)).toHaveLength(1);
+        expect((await submit(womensId, '19990000000')).statusCode).toBe(200);
+      });
+
+      it('reopens submitted teams when a same-size change costs more', async () => {
+        const plan = (
+          await createPlan('MENS_2', [comboTeams[0]!, planTeam('MENS_INDUSTRY', 'Acme Men B')])
+        ).json().data;
+        const [first, second] = plan.teams.map((team: Team) => team.id);
+        await pay(first, 55000);
+        expect((await submit(first, '19990000000')).statusCode).toBe(200);
+        expect((await submit(second, '19980000000')).statusCode).toBe(200);
+
+        const res = await changePlan('MENS_2_BRONZE', [first, second]);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().data).toMatchObject({ totalFeeLkr: 80000, amountDueLkr: 25000 });
+        expect(storedTeam(first).status).toBe('DRAFT');
+        expect(storedTeam(second).status).toBe('DRAFT');
+
+        await pay(first, 25000);
+        expect((await submit(first, '19990000000')).statusCode).toBe(200);
+        expect((await submit(second, '19980000000')).statusCode).toBe(200);
+      });
+
+      it('keeps submitted teams submitted when nothing more is due', async () => {
+        const plan = (
+          await createPlan('MENS_2_BRONZE', [comboTeams[0]!, planTeam('MENS_INDUSTRY', 'Acme Men B')])
+        ).json().data;
+        const [first, second] = plan.teams.map((team: Team) => team.id);
+        await pay(first, 80000);
+        expect((await submit(first, '19990000000')).statusCode).toBe(200);
+
+        const res = await changePlan('MENS_2', [first, second]);
+        expect(res.json().data).toMatchObject({ amountDueLkr: 0, creditLkr: 25000 });
+        expect(storedTeam(first).status).toBe('PENDING_VERIFICATION');
+      });
+
+      it('locks the plan once a team is approved', async () => {
+        const combo = (await createPlan('COMBO', comboTeams)).json().data;
+        storedTeam(combo.teams[0].id).status = 'APPROVED';
+
+        const res = await changePlan('SINGLE_WOMENS', [combo.teams[1].id]);
+        expect(res.statusCode).toBe(409);
+        expect(res.json().error.code).toBe('PLAN_CHANGE_LOCKED');
+        expect(storedTeam(combo.teams[0].id).registrationPlan).toBe('COMBO');
+      });
+
+      it('rejects unchanged plans, teams of other captains, and accounts with no registration', async () => {
+        const combo = (await createPlan('COMBO', comboTeams)).json().data;
+        const ids = combo.teams.map((team: Team) => team.id);
+
+        const unchanged = await changePlan('COMBO', ids);
+        expect(unchanged.json().error.details[0].issue).toBe('PLAN_UNCHANGED');
+
+        const mismatch = await changePlan('MENS_2', ids);
+        expect(mismatch.json().error.details[0].issue).toBe('PLAN_TEAMS_MISMATCH');
+
+        setUser(CAPTAIN_2_ID, { organizationName: 'Beta Corp' });
+        const other = (
+          await createPlan('SINGLE_MENS', [planTeam('MENS_INDUSTRY', 'Beta Men')], CAPTAIN_2_ID)
+        ).json().data;
+        const foreign = await changePlan('MENS_2', [ids[0], other.teams[0].id]);
+        expect(foreign.json().error.details[0].issue).toBe('INVALID_KEEP_TEAMS');
+
+        storedTeam(other.teams[0].id).status = 'WITHDRAWN';
+        const none = await changePlan(
+          'SINGLE_MENS',
+          [],
+          [planTeam('MENS_INDUSTRY', 'Beta Men B')],
+          CAPTAIN_2_ID,
+        );
+        expect(none.statusCode).toBe(404);
+        expect(none.json().error.code).toBe('NO_REGISTRATION');
+      });
+    });
   });
 });

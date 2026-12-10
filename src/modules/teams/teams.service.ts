@@ -34,6 +34,7 @@ import {
 } from '../public/public.service.js';
 import { companyKey, isSameCompany } from './company.js';
 import type {
+  ChangePlanRegistrationBody,
   CreatePlanRegistrationBody,
   CreateTeamBody,
   PlayerInput,
@@ -603,6 +604,38 @@ export async function createTeam(
   });
 }
 
+type RegistrationPlanEntry = (typeof REGISTRATION_PLANS)[number];
+
+/** Plans are for company accounts; partners register their teams one by one. */
+function assertPlanAccount(user: User): void {
+  if (user.organizationType !== 'INDUSTRY') {
+    throw new ForbiddenError(
+      'Registration plans are only available to company accounts',
+      'COMPANY_ACCOUNT_REQUIRED',
+    );
+  }
+  if (user.isPartner) {
+    throw new ForbiddenError(
+      'Partner accounts register their teams individually',
+      'PARTNER_ACCOUNT',
+    );
+  }
+}
+
+function assertPlanTeamCounts(plan: RegistrationPlanEntry, divisions: Team['division'][]): void {
+  const mensTeams = divisions.filter((division) => division === 'MENS_INDUSTRY').length;
+  const womensTeams = divisions.length - mensTeams;
+  if (mensTeams !== plan.mensTeams || womensTeams !== plan.womensTeams) {
+    throw new ValidationError('Teams do not match the selected registration plan', [
+      {
+        field: 'teams',
+        issue: 'PLAN_TEAMS_MISMATCH',
+        message: `${plan.code} requires ${plan.mensTeams} men's and ${plan.womensTeams} women's team(s), but you would have ${mensTeams} and ${womensTeams} including teams already registered`,
+      },
+    ]);
+  }
+}
+
 /**
  * Registers a company on a plan, or upgrades it: the account's active company teams plus the new ones must match the plan.
  * Payments already made carry over, so an upgrade only costs the difference.
@@ -615,18 +648,7 @@ export async function createPlanRegistration(
 
   return withTransaction(async (tx) => {
     const user = await getUser(tx, userId);
-    if (user.organizationType !== 'INDUSTRY') {
-      throw new ForbiddenError(
-        'Registration plans are only available to company accounts',
-        'COMPANY_ACCOUNT_REQUIRED',
-      );
-    }
-    if (user.isPartner) {
-      throw new ForbiddenError(
-        'Partner accounts register their teams individually',
-        'PARTNER_ACCOUNT',
-      );
-    }
+    assertPlanAccount(user);
 
     const config = await getActiveEventConfig(tx);
     assertRegistrationWindowOpen(config);
@@ -681,17 +703,7 @@ export async function createPlanRegistration(
     }
 
     const allDivisions = [...ownTeams, ...input.teams].map((team) => team.division);
-    const mensTeams = allDivisions.filter((division) => division === 'MENS_INDUSTRY').length;
-    const womensTeams = allDivisions.length - mensTeams;
-    if (mensTeams !== plan.mensTeams || womensTeams !== plan.womensTeams) {
-      throw new ValidationError('Teams do not match the selected registration plan', [
-        {
-          field: 'teams',
-          issue: 'PLAN_TEAMS_MISMATCH',
-          message: `${plan.code} requires ${plan.mensTeams} men's and ${plan.womensTeams} women's team(s), but you would have ${mensTeams} and ${womensTeams} including teams already registered`,
-        },
-      ]);
-    }
+    assertPlanTeamCounts(plan, allDivisions);
 
     await assertDraftCapacity(tx, userId, input.teams.length);
 
@@ -760,6 +772,232 @@ export async function createPlanRegistration(
         0,
         plan.totalFeeLkr - (await getPlanPaidLkr(tx, registrationGroupId)),
       ),
+      teams: planTeams,
+    };
+  });
+}
+
+export interface PlanChange extends PlanRegistration {
+  /** Paid beyond the new plan's total, for example after moving to a smaller plan. */
+  creditLkr: number;
+  /** Teams left out of the new plan, now withdrawn. */
+  withdrawnTeamIds: string[];
+}
+
+const CHANGE_DRAFT_STATUSES = new Set<Team['status']>(['DRAFT', 'CHANGES_REQUESTED']);
+
+/**
+ * Moves a company's registration to any other plan until one of its teams is approved: smaller, the same size
+ * or larger, and between men's and women's teams. Teams left out are withdrawn and leave the registration.
+ * Payments already made carry over to the teams that stay, so only the difference is due. When more is due and
+ * every remaining team is already submitted, those teams go back to DRAFT so the captain can pay and resubmit.
+ */
+export async function changePlanRegistration(
+  userId: string,
+  input: ChangePlanRegistrationBody,
+  ipAddress: string | null = null,
+): Promise<PlanChange> {
+  const plan = REGISTRATION_PLANS.find((entry) => entry.code === input.plan)!;
+
+  return withTransaction(async (tx) => {
+    const user = await getUser(tx, userId);
+    assertPlanAccount(user);
+
+    const config = await getActiveEventConfig(tx);
+    assertRegistrationWindowOpen(config);
+    for (const team of input.teams) {
+      getEnabledDivisionRule(config, team.division);
+    }
+
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`registration-plan:${companyKey(user)}`}))`,
+    );
+
+    const ownTeams = await tx
+      .select()
+      .from(teams)
+      .where(
+        and(
+          eq(teams.editionYear, config.editionYear),
+          eq(teams.captainUserId, userId),
+          inArray(teams.division, COMPANY_DIVISIONS),
+          notInArray(teams.status, ['WITHDRAWN', 'REJECTED']),
+        ),
+      );
+    if (ownTeams.length === 0) {
+      throw new NotFoundError(
+        'You have no registration to change; register on a plan instead',
+        'NO_REGISTRATION',
+      );
+    }
+    if (ownTeams.some((team) => team.status === 'APPROVED')) {
+      throw new ConflictError(
+        'Your registration has an approved team, so its plan can no longer be changed',
+        [
+          {
+            field: 'plan',
+            issue: 'PLAN_CHANGE_LOCKED',
+            message: 'Contact the organisers to change an approved registration',
+          },
+        ],
+        'PLAN_CHANGE_LOCKED',
+      );
+    }
+
+    const ownIds = new Set(ownTeams.map((team) => team.id));
+    const keepIds = new Set(input.keepTeamIds);
+    if (
+      keepIds.size !== input.keepTeamIds.length ||
+      input.keepTeamIds.some((teamId) => !ownIds.has(teamId))
+    ) {
+      throw new ValidationError('Teams to keep must be teams of your current registration', [
+        { field: 'keepTeamIds', issue: 'INVALID_KEEP_TEAMS' },
+      ]);
+    }
+    const keptTeams = ownTeams.filter((team) => keepIds.has(team.id));
+    const droppedTeams = ownTeams.filter((team) => !keepIds.has(team.id));
+
+    const currentPlanCode = ownTeams.find((team) => team.registrationPlan)?.registrationPlan;
+    if (currentPlanCode === plan.code && droppedTeams.length === 0 && input.teams.length === 0) {
+      throw new ValidationError('Your registration is already on this plan', [
+        { field: 'plan', issue: 'PLAN_UNCHANGED' },
+      ]);
+    }
+
+    assertPlanTeamCounts(plan, [...keptTeams, ...input.teams].map((team) => team.division));
+
+    // Payments so far: slips of the current teams and of teams that left the registration earlier.
+    const groupIds = [
+      ...new Set(
+        ownTeams.flatMap((team) => (team.registrationGroupId ? [team.registrationGroupId] : [])),
+      ),
+    ];
+    const registrationGroupId = groupIds[0] ?? randomUUID();
+    const groupTeams =
+      groupIds.length > 0
+        ? await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(inArray(teams.registrationGroupId, groupIds))
+        : [];
+    const paymentTeamIds = [...new Set([...ownIds, ...groupTeams.map((team) => team.id)])];
+    const existingSlips = await tx
+      .select()
+      .from(paymentSlips)
+      .where(
+        and(inArray(paymentSlips.teamId, paymentTeamIds), ne(paymentSlips.status, 'REJECTED')),
+      );
+    const uniqueSlips = [...new Map(existingSlips.map((slip) => [slip.fileKey, slip])).values()];
+    const paidLkr = uniqueSlips.reduce((sum, slip) => sum + slip.paidAmountLkr, 0);
+
+    const now = new Date();
+    for (const team of droppedTeams) {
+      await tx
+        .update(teams)
+        .set({
+          status: 'WITHDRAWN',
+          registrationGroupId: null,
+          registrationPlan: null,
+          planTotalLkr: null,
+          updatedAt: now,
+        })
+        .where(eq(teams.id, team.id));
+      await writeAuditLog(
+        {
+          actorUserId: userId,
+          action: 'TEAM_WITHDRAWN',
+          entityType: 'team',
+          entityId: team.id,
+          beforeState: { status: team.status, registrationPlan: team.registrationPlan },
+          afterState: { status: 'WITHDRAWN', reason: 'PLAN_CHANGED', newPlan: plan.code },
+          ipAddress,
+        },
+        tx,
+      );
+    }
+
+    await assertDraftCapacity(tx, userId, input.teams.length);
+
+    const fees = splitPlanFee(plan.totalFeeLkr, keptTeams.length + input.teams.length);
+    const planValues = {
+      registrationGroupId,
+      registrationPlan: plan.code,
+      planTotalLkr: plan.totalFeeLkr,
+    };
+    const amountDueLkr = Math.max(0, plan.totalFeeLkr - paidLkr);
+    // Nothing left to upload a slip on: send the submitted teams back so the difference can be paid.
+    const reopenSubmitted =
+      amountDueLkr > 0 &&
+      input.teams.length === 0 &&
+      !keptTeams.some((team) => CHANGE_DRAFT_STATUSES.has(team.status));
+
+    for (const [index, team] of keptTeams.entries()) {
+      const reopen =
+        reopenSubmitted && (team.status === 'PENDING_VERIFICATION' || team.status === 'WAITLISTED');
+      await tx
+        .update(teams)
+        .set({
+          ...planValues,
+          feeAmountLkr: fees[index]!,
+          ...(reopen ? { status: 'DRAFT' as const } : {}),
+          updatedAt: now,
+        })
+        .where(eq(teams.id, team.id));
+    }
+
+    // Sequential so the name check also catches duplicates within this request.
+    const newTeamIds: string[] = [];
+    for (const [index, team] of input.teams.entries()) {
+      const createdTeam = await insertDraftTeam(tx, {
+        ...team,
+        ...planValues,
+        organizationName: ownTeams[0]!.organizationName,
+        editionYear: config.editionYear,
+        captainUserId: userId,
+        feeAmountLkr: fees[keptTeams.length + index]!,
+      });
+      newTeamIds.push(createdTeam.id);
+    }
+
+    // Every remaining team carries each payment, so a dropped team's payment is not lost.
+    const remainingTeamIds = [...keptTeams.map((team) => team.id), ...newTeamIds];
+    const carriedSlips = remainingTeamIds.flatMap((teamId) => {
+      const held = new Set(
+        existingSlips.filter((slip) => slip.teamId === teamId).map((slip) => slip.fileKey),
+      );
+      return uniqueSlips
+        .filter((slip) => !held.has(slip.fileKey))
+        .map(({ id: _id, ...slip }) => ({ ...slip, teamId }));
+    });
+    if (carriedSlips.length > 0) {
+      await tx.insert(paymentSlips).values(carriedSlips);
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: userId,
+        action: 'REGISTRATION_PLAN_CHANGED',
+        entityType: 'registration_group',
+        entityId: registrationGroupId,
+        beforeState: { plan: currentPlanCode ?? null, teamIds: ownTeams.map((team) => team.id) },
+        afterState: { plan: plan.code, teamIds: remainingTeamIds, reopened: reopenSubmitted },
+        ipAddress,
+      },
+      tx,
+    );
+
+    const planTeams: TeamWithDetails[] = [];
+    for (const teamId of remainingTeamIds) {
+      planTeams.push(await loadTeamDetails(teamId, tx));
+    }
+
+    return {
+      registrationGroupId,
+      plan: plan.code,
+      totalFeeLkr: plan.totalFeeLkr,
+      amountDueLkr,
+      creditLkr: Math.max(0, paidLkr - plan.totalFeeLkr),
+      withdrawnTeamIds: droppedTeams.map((team) => team.id),
       teams: planTeams,
     };
   });
