@@ -59,16 +59,20 @@ function normalizeStagingSlipKey(rawKey: string): string {
   return trimmed;
 }
 
+/** A team can be submitted before paying, so slips are accepted until it is approved. */
+const SLIP_UPLOAD_STATUSES: Team['status'][] = [
+  'DRAFT',
+  'CHANGES_REQUESTED',
+  'PENDING_VERIFICATION',
+  'WAITLISTED',
+];
+
 function assertTeamEditableForSlip(team: Team, actor: TeamActor): void {
   assertTeamAccess(team, actor);
 
-  if (
-    actor.role !== 'ADMIN' &&
-    team.status !== 'DRAFT' &&
-    team.status !== 'CHANGES_REQUESTED'
-  ) {
+  if (actor.role !== 'ADMIN' && !SLIP_UPLOAD_STATUSES.includes(team.status)) {
     throw new ForbiddenError(
-      'Payment slips can only be uploaded while team is in DRAFT or CHANGES_REQUESTED status',
+      'Payment slips can only be uploaded until the team is approved',
       'TEAM_NOT_EDITABLE',
     );
   }
@@ -94,7 +98,7 @@ async function persistValidatedPaymentSlip(
     }),
   );
 
-  // A plan is paid once, so its slip is recorded on every plan team that is still editable.
+  // A plan is paid once, so its slip is recorded on every plan team that is not approved yet.
   const planTeams = team.registrationGroupId
     ? await db
         .select({ id: teams.id })
@@ -102,7 +106,7 @@ async function persistValidatedPaymentSlip(
         .where(
           and(
             eq(teams.registrationGroupId, team.registrationGroupId),
-            inArray(teams.status, ['DRAFT', 'CHANGES_REQUESTED']),
+            inArray(teams.status, SLIP_UPLOAD_STATUSES),
             ne(teams.id, team.id),
           ),
         )

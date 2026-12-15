@@ -244,6 +244,7 @@ export const adminTeamsQuerySchema = z.object({
   status: optionalEmptyToUndefined(z.enum(teamStatusEnum.enumValues)),
   division: optionalEmptyToUndefined(z.enum(divisionEnum.enumValues)),
   editionYear: optionalEmptyToUndefined(z.coerce.number().int().min(2018).max(2100)),
+  hasPendingChanges: optionalEmptyToUndefined(booleanField),
   search: optionalEmptyToUndefined(z.string().trim().min(1).max(120)),
   page: z.coerce.number().int().min(1).default(PAGINATION_DEFAULTS.PAGE),
   limit: z.coerce
@@ -373,6 +374,19 @@ export const reviewTeamSchema = z
     }
   });
 
+export const reviewTeamChangesSchema = z
+  .object({
+    decision: z.enum(['ACCEPT', 'DECLINE']),
+    /** The request the admin looked at; newer edits by the captain are not accepted unseen. */
+    requestedAt: z.string().datetime(),
+    notes: z.string().trim().max(2000).optional(),
+  })
+  .refine((value) => value.decision === 'ACCEPT' || Boolean(value.notes), {
+    path: ['notes'],
+    message: 'Notes are required when declining changes',
+  });
+
+export type ReviewTeamChangesBody = z.infer<typeof reviewTeamChangesSchema>;
 export type UpdateEventConfigBody = z.infer<typeof updateEventConfigSchema>;
 export type CreateWinnerBody = z.infer<typeof createWinnerSchema>;
 export type UpdateWinnerBody = z.infer<typeof updateWinnerSchema>;

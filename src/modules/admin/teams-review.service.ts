@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, inArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db, withTransaction } from '../../db/index.js';
 import {
   eventConfigs,
@@ -23,7 +23,17 @@ import {
   triggerRevalidation,
   type RevalidationLogger,
 } from '../../services/revalidation.service.js';
-import type { AdminTeamsQuery, ReviewTeamBody } from './admin.schemas.js';
+import {
+  assertTeamNameAvailable,
+  getEventConfigForEdition,
+  getPlanPaidLkr,
+  isUniqueViolation,
+  lockTeamForEdit,
+  teamNameTakenError,
+  validateSquadForTeam,
+  writeSquad,
+} from '../teams/teams.service.js';
+import type { AdminTeamsQuery, ReviewTeamBody, ReviewTeamChangesBody } from './admin.schemas.js';
 import { normalizeAuditIp, toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
 
 export interface AdminPaymentSlipSummary {
@@ -131,6 +141,11 @@ export async function listAdminTeams(
   }
   if (query.editionYear !== undefined) {
     conditions.push(eq(teams.editionYear, query.editionYear));
+  }
+  if (query.hasPendingChanges !== undefined) {
+    conditions.push(
+      query.hasPendingChanges ? isNotNull(teams.pendingChanges) : isNull(teams.pendingChanges),
+    );
   }
   if (query.search !== undefined) {
     const pattern = `%${query.search}%`;
@@ -319,6 +334,23 @@ export async function reviewTeam(
           ],
           'PAYMENT_SLIP_REQUIRED',
         );
+      }
+
+      if (team.registrationGroupId && team.planTotalLkr) {
+        const paidLkr = await getPlanPaidLkr(tx, team.registrationGroupId);
+        if (paidLkr < team.planTotalLkr) {
+          throw new ConflictError(
+            'Payment slips do not cover the full plan price',
+            [
+              {
+                field: 'slipId',
+                issue: 'PLAN_PAYMENT_INCOMPLETE',
+                message: `LKR ${paidLkr} of LKR ${team.planTotalLkr} paid`,
+              },
+            ],
+            'PLAN_PAYMENT_INCOMPLETE',
+          );
+        }
       }
 
       const [activeConfig] = await tx
@@ -543,4 +575,92 @@ export async function reviewTeam(
     ...txOutcome.team,
     paymentSlip: txOutcome.slip,
   };
+}
+
+/**
+ * Accepts or declines a captain's edits to a submitted team. Accepting applies them to the team;
+ * declining drops them and shows the notes to the captain.
+ */
+export async function reviewTeamChanges(
+  teamId: string,
+  input: ReviewTeamChangesBody,
+  actor: AdminActorContext,
+): Promise<AdminTeamDetail> {
+  await withTransaction(async (tx) => {
+    const team = await lockTeamForEdit(tx, teamId);
+    const changes = team.pendingChanges;
+
+    if (!changes || changes.requestedAt !== input.requestedAt) {
+      throw new ConflictError(
+        'These changes were updated or already reviewed. Reload the team and check again.',
+        undefined,
+        'PENDING_CHANGES_OUTDATED',
+      );
+    }
+    if (team.status === 'WITHDRAWN' || team.status === 'REJECTED') {
+      throw new ConflictError(
+        `Changes to a team in status ${team.status} cannot be reviewed`,
+        undefined,
+        'INVALID_TEAM_STATE',
+      );
+    }
+
+    const accepted = input.decision === 'ACCEPT';
+    const currentPlayers = await tx.select().from(players).where(eq(players.teamId, teamId));
+
+    if (accepted && changes.details?.teamName) {
+      await assertTeamNameAvailable(tx, {
+        editionYear: team.editionYear,
+        division: team.division,
+        teamName: changes.details.teamName,
+        excludeTeamId: team.id,
+      });
+    }
+    if (accepted && changes.players) {
+      const config = await getEventConfigForEdition(tx, team.editionYear);
+      const squad = await validateSquadForTeam(
+        tx,
+        team,
+        config,
+        changes.players.map((player) => ({
+          ...player,
+          isCaptain: player.isCaptain ?? false,
+          isSubstitute: player.isSubstitute ?? false,
+        })),
+      );
+      await writeSquad(tx, teamId, squad);
+    }
+
+    try {
+      await tx
+        .update(teams)
+        .set({
+          ...(accepted ? changes.details : {}),
+          pendingChanges: null,
+          reviewNotes: input.notes || null,
+          updatedAt: new Date(),
+        })
+        .where(eq(teams.id, teamId));
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw teamNameTakenError(changes.details?.teamName ?? team.teamName);
+      }
+      throw error;
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: actor.actorUserId,
+        action: accepted ? 'TEAM_EDIT_ACCEPTED' : 'TEAM_EDIT_DECLINED',
+        entityType: 'team',
+        entityId: teamId,
+        beforeState: { ...toAuditSnapshot(team), players: currentPlayers },
+        afterState: { changes, notes: input.notes ?? null },
+        ipAddress: normalizeAuditIp(actor.ipAddress),
+      },
+      tx,
+    );
+  });
+
+  return getAdminTeamDetail(teamId);
 }

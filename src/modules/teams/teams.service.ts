@@ -14,6 +14,7 @@ import {
   type EventConfig,
   type NewTeam,
   type PaymentSlip,
+  type PendingTeamChanges,
   type Player,
   type Team,
   type User,
@@ -51,6 +52,13 @@ const CAPTAIN_WITHDRAWABLE_STATUSES = new Set<Team['status']>([
 ]);
 
 const COMPANY_DIVISIONS: Team['division'][] = ['MENS_INDUSTRY', 'WOMENS_INDUSTRY'];
+
+/** Submitted teams: a captain's edits wait for an admin instead of applying at once. */
+const CHANGE_REQUEST_STATUSES = new Set<Team['status']>([
+  'PENDING_VERIFICATION',
+  'WAITLISTED',
+  'APPROVED',
+]);
 
 export type TeamsDbClient = Database | TransactionDatabase;
 
@@ -210,6 +218,7 @@ function normalizeSquadInput(
   }));
 }
 
+/** Checks a squad's upper limits. It may be incomplete: missing players and IDs can be added later. */
 export function validateSquadStructure(
   playersInput: ReadonlyArray<{
     fullName: string;
@@ -221,19 +230,18 @@ export function validateSquadStructure(
     jerseyNumber?: number | null;
     tshirtSize?: string | null;
   }>,
-  divisionRule: Pick<DivisionRuleConfig, 'minSquadSize' | 'maxSquadSize'>,
+  divisionRule: Pick<DivisionRuleConfig, 'maxSquadSize'>,
 ): NormalizedPlayerRecord[] {
-  const minSize = divisionRule.minSquadSize ?? 6;
   const maxSize = divisionRule.maxSquadSize ?? 8;
 
-  if (playersInput.length < minSize || playersInput.length > maxSize) {
+  if (playersInput.length > maxSize) {
     throw new ValidationError(
-      `Squad must contain between ${minSize} and ${maxSize} players`,
+      `Squad can contain at most ${maxSize} players`,
       [
         {
           field: 'players',
           issue: 'INVALID_SQUAD_SIZE',
-          message: `Expected between ${minSize} and ${maxSize} players, received ${playersInput.length}`,
+          message: `Expected at most ${maxSize} players, received ${playersInput.length}`,
         },
       ],
     );
@@ -241,21 +249,21 @@ export function validateSquadStructure(
 
   const normalized = normalizeSquadInput(playersInput);
   const captainCount = normalized.filter((player) => player.isCaptain).length;
-  if (captainCount !== 1) {
-    throw new ValidationError('Squad must designate exactly 1 captain', [
+  if (captainCount > 1) {
+    throw new ValidationError('Squad can have only 1 captain', [
       {
         field: 'players',
         issue: 'INVALID_CAPTAIN_COUNT',
-        message: `Expected exactly 1 captain, received ${captainCount}`,
+        message: `Expected at most 1 captain, received ${captainCount}`,
       },
     ]);
   }
 
   const subCount = normalized.filter((player) => player.isSubstitute).length;
   const playingCount = normalized.length - subCount;
-  if (subCount > 2 || playingCount !== 6) {
+  if (subCount > 2 || playingCount > 6) {
     throw new ValidationError(
-      'Squad must have exactly 6 playing members and at most 2 substitutes',
+      'Squad can have at most 6 playing members and 2 substitutes',
       [
         {
           field: 'players',
@@ -270,6 +278,7 @@ export function validateSquadStructure(
   const intraDuplicates: ErrorDetail[] = [];
 
   for (const player of normalized) {
+    if (!player.identifierNumber) continue;
     if (seenIds.has(player.identifierNumber)) {
       intraDuplicates.push({
         field: `players.${player.index}.identifierNumber`,
@@ -296,11 +305,12 @@ export async function assertNoCrossTeamPlayerConflicts(
     normalizedPlayers: ReadonlyArray<Pick<NormalizedPlayerRecord, 'index' | 'identifierNumber'>>;
   },
 ): Promise<void> {
-  if (params.normalizedPlayers.length === 0) {
+  const identifierNumbers = params.normalizedPlayers
+    .map((p) => p.identifierNumber)
+    .filter(Boolean);
+  if (identifierNumbers.length === 0) {
     return;
   }
-
-  const identifierNumbers = params.normalizedPlayers.map((p) => p.identifierNumber);
 
   const conflicts = await client
     .select({
@@ -339,7 +349,7 @@ export async function assertNoCrossTeamPlayerConflicts(
   );
 }
 
-async function assertTeamNameAvailable(
+export async function assertTeamNameAvailable(
   client: TeamsDbClient,
   params: {
     editionYear: number;
@@ -366,17 +376,7 @@ async function assertTeamNameAvailable(
     .limit(1);
 
   if (existing) {
-    throw new ConflictError(
-      `Team name "${params.teamName}" is already taken in this division`,
-      [
-        {
-          field: 'teamName',
-          issue: 'DUPLICATE_TEAM_NAME',
-          message: 'A team with this name already exists in this division',
-        },
-      ],
-      'DUPLICATE_TEAM_NAME',
-    );
+    throw teamNameTakenError(params.teamName);
   }
 }
 
@@ -507,17 +507,7 @@ async function insertDraftTeam(
       .returning();
   } catch (error) {
     if (isUniqueViolation(error)) {
-      throw new ConflictError(
-        `Team name "${values.teamName}" is already taken in this division`,
-        [
-          {
-            field: 'teamName',
-            issue: 'DUPLICATE_TEAM_NAME',
-            message: 'A team with this name already exists in this division',
-          },
-        ],
-        'DUPLICATE_TEAM_NAME',
-      );
+      throw teamNameTakenError(values.teamName);
     }
     throw error;
   }
@@ -542,7 +532,8 @@ async function getUser(client: TeamsDbClient, userId: string): Promise<User> {
 }
 
 /** Sums the non-rejected slips of a plan, counting a slip shared by several of its teams once. */
-async function getPlanPaidLkr(client: TeamsDbClient, registrationGroupId: string): Promise<number> {
+/** Total paid toward a plan. A slip is recorded on every team of the plan, so each file counts once. */
+export async function getPlanPaidLkr(client: TeamsDbClient, registrationGroupId: string): Promise<number> {
   const planTeams = await client
     .select({ id: teams.id })
     .from(teams)
@@ -1021,157 +1012,213 @@ export async function updateTeam(
   role: UserRole,
   input: UpdateTeamBody,
 ): Promise<TeamWithDetails> {
-  const [team] = await db.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+  return withTransaction(async (tx) => {
+    const team = await getTeamForEdit(tx, teamId, { userId, role });
+    const needsApproval = editNeedsApproval(team, role);
 
-  if (!team) {
-    throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
-  }
+    if (
+      input.teamName !== undefined &&
+      input.teamName.toLowerCase() !== team.teamName.toLowerCase()
+    ) {
+      await assertTeamNameAvailable(tx, {
+        editionYear: team.editionYear,
+        division: team.division,
+        teamName: input.teamName,
+        excludeTeamId: team.id,
+      });
+    }
 
-  assertTeamAccess(team, { userId, role });
+    const fields = [
+      'teamName',
+      'organizationName',
+      'captainName',
+      'captainEmail',
+      'captainPhone',
+      'viceCaptainPhone',
+    ] as const;
+    const provided = fields.filter((field) => input[field] !== undefined);
+    if (provided.length === 0) {
+      return loadTeamDetails(teamId, tx);
+    }
 
-  if (
-    role !== 'ADMIN' &&
-    team.status !== 'DRAFT' &&
-    team.status !== 'CHANGES_REQUESTED'
-  ) {
-    throw new ForbiddenError(
-      'Team details can only be edited while in DRAFT or CHANGES_REQUESTED status',
-      'TEAM_NOT_EDITABLE',
-    );
-  }
+    if (needsApproval) {
+      // Saving the current value again takes that field back out of the request.
+      const details = Object.fromEntries(
+        Object.entries({
+          ...team.pendingChanges?.details,
+          ...Object.fromEntries(provided.map((field) => [field, input[field]])),
+        }).filter(([field, value]) => value !== team[field as (typeof fields)[number]]),
+      );
+      await savePendingChanges(tx, team, {
+        details: Object.keys(details).length > 0 ? details : undefined,
+      });
+      return loadTeamDetails(teamId, tx);
+    }
 
-  if (input.teamName !== undefined && input.teamName.toLowerCase() !== team.teamName.toLowerCase()) {
-    await assertTeamNameAvailable(db, {
-      editionYear: team.editionYear,
-      division: team.division,
-      teamName: input.teamName,
-      excludeTeamId: team.id,
-    });
-  }
-
-  const updateValues: Partial<typeof teams.$inferInsert> = {
-    ...(input.teamName !== undefined ? { teamName: input.teamName } : {}),
-    ...(input.organizationName !== undefined ? { organizationName: input.organizationName } : {}),
-    ...(input.captainName !== undefined ? { captainName: input.captainName } : {}),
-    ...(input.captainEmail !== undefined ? { captainEmail: input.captainEmail } : {}),
-    ...(input.captainPhone !== undefined ? { captainPhone: input.captainPhone } : {}),
-    ...(input.viceCaptainPhone !== undefined ? { viceCaptainPhone: input.viceCaptainPhone } : {}),
-  };
-
-  if (Object.keys(updateValues).length > 0) {
     try {
-      await db
+      await tx
         .update(teams)
         .set({
-          ...updateValues,
+          ...Object.fromEntries(provided.map((field) => [field, input[field]])),
           updatedAt: new Date(),
         })
         .where(eq(teams.id, teamId));
     } catch (error) {
       if (isUniqueViolation(error)) {
-        throw new ConflictError(
-          `Team name "${input.teamName ?? team.teamName}" is already taken in this division`,
-          [
-            {
-              field: 'teamName',
-              issue: 'DUPLICATE_TEAM_NAME',
-              message: 'A team with this name already exists in this division',
-            },
-          ],
-          'DUPLICATE_TEAM_NAME',
-        );
+        throw teamNameTakenError(input.teamName ?? team.teamName);
       }
       throw error;
     }
-  }
+    if (role !== 'ADMIN') {
+      // Edited directly again (changes were requested), so an older request no longer applies.
+      await savePendingChanges(tx, team, { details: undefined });
+    }
 
-  return loadTeamDetails(teamId, db);
+    return loadTeamDetails(teamId, tx);
+  });
+}
+
+export function teamNameTakenError(teamName: string): ConflictError {
+  return new ConflictError(
+    `Team name "${teamName}" is already taken in this division`,
+    [
+      {
+        field: 'teamName',
+        issue: 'DUPLICATE_TEAM_NAME',
+        message: 'A team with this name already exists in this division',
+      },
+    ],
+    'DUPLICATE_TEAM_NAME',
+  );
+}
+
+/** Loads a team under a lock shared with admins accepting its pending changes. */
+export async function lockTeamForEdit(tx: TransactionDatabase, teamId: string): Promise<Team> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`team-edit:${teamId}`}))`);
+  const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+  if (!team) {
+    throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
+  }
+  return team;
+}
+
+async function getTeamForEdit(
+  tx: TransactionDatabase,
+  teamId: string,
+  actor: TeamActor,
+): Promise<Team> {
+  const team = await lockTeamForEdit(tx, teamId);
+  assertTeamAccess(team, actor);
+  return team;
+}
+
+/** True when the edit must wait for an admin; throws when the team can no longer be edited. */
+function editNeedsApproval(team: Team, role: UserRole): boolean {
+  if (role === 'ADMIN' || team.status === 'DRAFT' || team.status === 'CHANGES_REQUESTED') {
+    return false;
+  }
+  if (CHANGE_REQUEST_STATUSES.has(team.status)) {
+    return true;
+  }
+  throw new ForbiddenError(
+    'This team can no longer be edited in its current status',
+    'TEAM_NOT_EDITABLE',
+  );
+}
+
+/** Replaces the given parts of a team's pending changes, clearing the request when nothing is left. */
+async function savePendingChanges(
+  tx: TransactionDatabase,
+  team: Team,
+  changes: Partial<Pick<PendingTeamChanges, 'details' | 'players'>>,
+): Promise<PendingTeamChanges | null> {
+  const merged = { ...team.pendingChanges, ...changes };
+  const pendingChanges: PendingTeamChanges | null =
+    merged.details || merged.players
+      ? { details: merged.details, players: merged.players, requestedAt: new Date().toISOString() }
+      : null;
+  if (pendingChanges || team.pendingChanges) {
+    await tx.update(teams).set({ pendingChanges }).where(eq(teams.id, team.id));
+  }
+  return pendingChanges;
 }
 
 /**
- * Atomically replaces a team's squad after enforcing edit gates, squad composition rules, and cross-team player ID uniqueness.
+ * Replaces a team's squad after checking squad limits and cross-team player ID uniqueness. Once the team is
+ * submitted, a captain's new squad waits for an admin to accept it and cannot be sent after the squad lock.
  */
 export async function replaceSquad(
   teamId: string,
   userId: string,
   role: UserRole,
   playersInput: PlayerInput[],
-): Promise<{ teamId: string; players: Player[] }> {
+): Promise<{ teamId: string; players: Player[]; pendingChanges: PendingTeamChanges | null }> {
   return withTransaction(async (tx) => {
-    const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
-
-    if (!team) {
-      throw new NotFoundError('Team not found', 'TEAM_NOT_FOUND');
-    }
-
-    assertTeamAccess(team, { userId, role });
+    const team = await getTeamForEdit(tx, teamId, { userId, role });
+    const needsApproval = editNeedsApproval(team, role);
 
     const config = await getEventConfigForEdition(tx, team.editionYear);
-    const now = new Date();
-
-    if (role !== 'ADMIN') {
-      if (team.status === 'APPROVED') {
-        if (config.squadLockAt && now.getTime() >= config.squadLockAt.getTime()) {
-          throw new ForbiddenError(
-            'Squad editing is locked after the squad lock deadline',
-            'SQUAD_LOCKED',
-          );
-        }
-      } else if (team.status !== 'DRAFT' && team.status !== 'CHANGES_REQUESTED') {
-        throw new ForbiddenError(
-          'Squad cannot be edited in the current team status',
-          'TEAM_NOT_EDITABLE',
-        );
-      }
+    if (needsApproval && config.squadLockAt && Date.now() >= config.squadLockAt.getTime()) {
+      throw new ForbiddenError(
+        'Squad editing is locked after the squad lock deadline',
+        'SQUAD_LOCKED',
+      );
     }
 
-    const divisionRule = config.divisionsConfig?.[team.division] ?? {
-      minSquadSize: 6,
-      maxSquadSize: 8,
-    };
+    const squad = await validateSquadForTeam(tx, team, config, playersInput);
 
-    const normalizedPlayers = validateSquadStructure(playersInput, divisionRule);
+    if (needsApproval) {
+      const pendingChanges = await savePendingChanges(tx, team, { players: squad });
+      const { teamPlayers } = await loadTeamRelations(teamId, tx);
+      return { teamId, players: teamPlayers, pendingChanges };
+    }
 
-    await assertNoCrossTeamPlayerConflicts(tx, {
-      teamId: team.id,
-      editionYear: team.editionYear,
-      division: team.division,
-      normalizedPlayers,
-    });
+    const insertedPlayers = await writeSquad(tx, teamId, squad);
+    const pendingChanges =
+      role === 'ADMIN'
+        ? team.pendingChanges
+        : await savePendingChanges(tx, team, { players: undefined });
 
-    await tx.delete(players).where(eq(players.teamId, teamId));
-
-    const insertedPlayers = await tx
-      .insert(players)
-      .values(
-        normalizedPlayers.map((player) => ({
-          teamId,
-          fullName: player.fullName,
-          role: player.role,
-          isCaptain: player.isCaptain,
-          isSubstitute: player.isSubstitute,
-          identifierType: player.identifierType,
-          identifierNumber: player.identifierNumber,
-          jerseyNumber: player.jerseyNumber,
-          tshirtSize: player.tshirtSize,
-        })),
-      )
-      .returning();
-
-    await tx
-      .update(teams)
-      .set({ updatedAt: now })
-      .where(eq(teams.id, teamId));
-
-    return {
-      teamId,
-      players: insertedPlayers,
-    };
+    return { teamId, players: insertedPlayers, pendingChanges };
   });
 }
 
+export async function validateSquadForTeam(
+  tx: TransactionDatabase,
+  team: Team,
+  config: EventConfig,
+  playersInput: Parameters<typeof validateSquadStructure>[0],
+): Promise<NonNullable<PendingTeamChanges['players']>> {
+  const normalizedPlayers = validateSquadStructure(
+    playersInput,
+    config.divisionsConfig?.[team.division] ?? { maxSquadSize: 8 },
+  );
+  await assertNoCrossTeamPlayerConflicts(tx, {
+    teamId: team.id,
+    editionYear: team.editionYear,
+    division: team.division,
+    normalizedPlayers,
+  });
+  return normalizedPlayers.map(({ index: _index, ...player }) => player);
+}
+
+export async function writeSquad(
+  tx: TransactionDatabase,
+  teamId: string,
+  squad: NonNullable<PendingTeamChanges['players']>,
+): Promise<Player[]> {
+  await tx.delete(players).where(eq(players.teamId, teamId));
+  const insertedPlayers = await tx
+    .insert(players)
+    .values(squad.map((player) => ({ ...player, teamId })))
+    .returning();
+  await tx.update(teams).set({ updatedAt: new Date() }).where(eq(teams.id, teamId));
+  return insertedPlayers;
+}
+
 /**
- * Submits a team registration atomically under a division advisory lock, validates squad and payment slip,
+ * Submits a team registration atomically under a division advisory lock. The squad and payment slip may still
+ * be incomplete (an admin checks the payment before approving). Validates what is there,
  * transitions status to PENDING_VERIFICATION (or WAITLISTED), logs TEAM_SUBMITTED, and emails the captain.
  */
 export async function submitTeam(
@@ -1236,33 +1283,6 @@ export async function submitTeam(
       division: team.division,
       normalizedPlayers,
     });
-
-    const hasValidSlip = slipRows.some((slip) => slip.status !== 'REJECTED');
-    if (!hasValidSlip) {
-      throw new ValidationError(
-        'At least one non-rejected payment slip is required before submitting',
-        [
-          {
-            field: 'paymentSlips',
-            issue: 'PAYMENT_SLIP_REQUIRED',
-            message: 'Upload a payment slip before submitting your team',
-          },
-        ],
-      );
-    }
-
-    if (team.registrationGroupId && team.planTotalLkr !== null) {
-      const paidLkr = await getPlanPaidLkr(tx, team.registrationGroupId);
-      if (paidLkr < team.planTotalLkr) {
-        throw new ValidationError('Payment slips do not cover the full plan price', [
-          {
-            field: 'paymentSlips',
-            issue: 'PLAN_PAYMENT_INCOMPLETE',
-            message: `LKR ${paidLkr} of LKR ${team.planTotalLkr} paid`,
-          },
-        ]);
-      }
-    }
 
     const [capacityRow] = await tx
       .select({ count: sql<number>`count(*)::int` })

@@ -153,46 +153,52 @@ export const playerInputSchema = z.object({
   isCaptain: z.boolean().default(false),
   isSubstitute: z.boolean().default(false),
   identifierType: identifierTypeSchema,
+  /** Empty while the ID is not known yet. */
   identifierNumber: z
     .string()
     .trim()
-    .min(3, 'Identifier number must be at least 3 characters')
     .max(40, 'Identifier number must be at most 40 characters')
-    .transform((value) => value.trim().toUpperCase()),
+    .refine((value) => value === '' || value.length >= 3, {
+      message: 'Identifier number must be at least 3 characters',
+    })
+    .transform((value) => value.toUpperCase())
+    .default(''),
   jerseyNumber: optionalNullableJerseyNumberField,
   tshirtSize: optionalNullableTshirtSizeField,
 });
 
+/** A squad may be saved incomplete; only its upper limits are enforced. */
 export const putPlayersSchema = z
   .object({
     players: z
       .array(playerInputSchema)
-      .min(6, 'Squad must include at least 6 players')
+      .min(1, 'Squad must include at least 1 player')
       .max(8, 'Squad can include at most 8 players'),
   })
   .superRefine((data, ctx) => {
     const captainCount = data.players.filter((player) => player.isCaptain).length;
-    if (captainCount !== 1) {
+    if (captainCount > 1) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'Squad must designate exactly 1 captain',
+        message: 'Squad can have only 1 captain',
         path: ['players'],
       });
     }
 
     const substituteCount = data.players.filter((player) => player.isSubstitute).length;
     const playingCount = data.players.length - substituteCount;
-    if (substituteCount > 2 || playingCount !== 6) {
+    if (substituteCount > 2 || playingCount > 6) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'Squad must contain 6 playing members and at most 2 substitutes',
+        message: 'Squad can have at most 6 playing members and 2 substitutes',
         path: ['players'],
       });
     }
 
     const seenIdentifiers = new Set<string>();
     data.players.forEach((player, index) => {
-      const normalized = player.identifierNumber.trim().toUpperCase();
+      const normalized = player.identifierNumber;
+      if (!normalized) return;
       if (seenIdentifiers.has(normalized)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,

@@ -2,6 +2,7 @@ import { relations, sql } from 'drizzle-orm';
 import {
   index,
   integer,
+  jsonb,
   pgTable,
   smallint,
   text,
@@ -12,8 +13,27 @@ import {
 } from 'drizzle-orm/pg-core';
 import { divisionEnum, teamStatusEnum } from '../enums.js';
 import { paymentSlips } from './payment-slips.js';
-import { players } from './players.js';
+import { players, type NewPlayer } from './players.js';
 import { users } from './users.js';
+
+export interface TeamDetailChanges {
+  teamName?: string;
+  organizationName?: string;
+  captainName?: string;
+  captainEmail?: string;
+  captainPhone?: string;
+  viceCaptainPhone?: string | null;
+}
+
+/** A captain's edits to an already submitted team, waiting for an admin to accept them. */
+export interface PendingTeamChanges {
+  /** Only the fields that differ from the team. */
+  details?: TeamDetailChanges;
+  /** The whole new squad, replacing the current one. */
+  players?: Omit<NewPlayer, 'id' | 'teamId' | 'createdAt' | 'updatedAt'>[];
+  /** Also identifies this version, so an admin never accepts edits they have not seen. */
+  requestedAt: string;
+}
 
 export const teams = pgTable(
   'teams',
@@ -40,6 +60,7 @@ export const teams = pgTable(
     reviewNotes: text('review_notes'),
     reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'set null' }),
     reviewedAt: timestamp('reviewed_at', { withTimezone: true, mode: 'date' }),
+    pendingChanges: jsonb('pending_changes').$type<PendingTeamChanges>(),
     submittedAt: timestamp('submitted_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()

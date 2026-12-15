@@ -75,7 +75,7 @@ describe('teams.schemas', () => {
     expect(slipIdParamsSchema.safeParse({ slipId: '123' }).success).toBe(false);
   });
 
-  it('validates squad bounds (6..8), 6 playing + up to 2 subs, exactly 1 captain, and normalizes IDs', () => {
+  it('allows incomplete squads up to 6 playing + 2 subs and 1 captain, and normalizes IDs', () => {
     const sixPlayers = Array.from({ length: 6 }, (_, i) =>
       makePlayer(i + 1, {
         isSubstitute: false,
@@ -90,16 +90,23 @@ describe('teams.schemas', () => {
     const eightPlayers = Array.from({ length: 8 }, (_, i) => makePlayer(i + 1));
     expect(putPlayersSchema.safeParse({ players: eightPlayers }).success).toBe(true);
 
-    // Too few (< 6)
-    expect(putPlayersSchema.safeParse({ players: sixPlayers.slice(0, 5) }).success).toBe(false);
+    // Fewer than 6 is allowed, but not an empty squad
+    expect(putPlayersSchema.safeParse({ players: sixPlayers.slice(0, 2) }).success).toBe(true);
+    expect(putPlayersSchema.safeParse({ players: [] }).success).toBe(false);
+
+    // IDs may be missing, and missing IDs are not duplicates; a short ID is still a typo
+    const noIds = sixPlayers.map(({ identifierNumber: _id, ...p }) => p);
+    expect(putPlayersSchema.parse({ players: noIds }).players[0]?.identifierNumber).toBe('');
+    const shortId = [{ ...sixPlayers[0], identifierNumber: '12' }];
+    expect(putPlayersSchema.safeParse({ players: shortId }).success).toBe(false);
 
     // Too many (> 8)
     const ninePlayers = Array.from({ length: 9 }, (_, i) => makePlayer(i + 1));
     expect(putPlayersSchema.safeParse({ players: ninePlayers }).success).toBe(false);
 
-    // 0 captains
+    // 0 captains is allowed
     const noCaptain = sixPlayers.map((p) => ({ ...p, isCaptain: false }));
-    expect(putPlayersSchema.safeParse({ players: noCaptain }).success).toBe(false);
+    expect(putPlayersSchema.safeParse({ players: noCaptain }).success).toBe(true);
 
     // 2 captains
     const twoCaptains = sixPlayers.map((p, i) => ({ ...p, isCaptain: i < 2 }));

@@ -19,6 +19,7 @@ import {
   type PresignMediaBody,
   type PresignUploadBody,
   type ReviewTeamBody,
+  type ReviewTeamChangesBody,
   type TeamIdParams,
   type UpdateAnnouncementBody,
   type UpdateEventConfigBody,
@@ -57,6 +58,7 @@ import {
   getAdminTeamDetail,
   listAdminTeams,
   reviewTeam,
+  reviewTeamChanges,
 } from './teams-review.service.js';
 import {
   finalizeCmsUploadFromBuffer,
@@ -118,6 +120,15 @@ export async function updateEventConfigHandler(
   const actor = extractAdminActor(request);
   const updated = await updateEventConfig(request.body, actor, request.log);
   return success(reply, updated);
+}
+
+export async function reviewTeamChangesHandler(
+  request: FastifyRequest<{ Params: TeamIdParams; Body: ReviewTeamChangesBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractAdminActor(request);
+  const team = await reviewTeamChanges(request.params.teamId, request.body, actor);
+  return success(reply, team);
 }
 
 export async function listWinnersHandler(

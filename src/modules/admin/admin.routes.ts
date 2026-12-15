@@ -24,6 +24,7 @@ import {
   listWinnersHandler,
   presignMediaHandler,
   presignUploadHandler,
+  reviewTeamChangesHandler,
   reviewTeamHandler,
   updateAnnouncementHandler,
   updateEventConfigHandler,
@@ -50,6 +51,7 @@ import {
   partnerIdParamsSchema,
   presignMediaSchema,
   presignUploadSchema,
+  reviewTeamChangesSchema,
   reviewTeamSchema,
   statIdParamsSchema,
   teamIdParamsSchema,
@@ -68,6 +70,17 @@ import {
 const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
   typedApp.addHook('onRequest', authorize('ADMIN'));
+
+  typedApp.post(
+    '/teams/:teamId/changes/review',
+    {
+      schema: {
+        params: teamIdParamsSchema,
+        body: reviewTeamChangesSchema,
+      },
+    },
+    reviewTeamChangesHandler,
+  );
 
   // Event configuration
   typedApp.get('/event-config', getEventConfigHandler);

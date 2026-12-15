@@ -83,6 +83,7 @@ const SNAKE_TO_CAMEL: Record<string, string> = {
   reviewed_by: 'reviewedBy',
   reviewed_at: 'reviewedAt',
   submitted_at: 'submittedAt',
+  pending_changes: 'pendingChanges',
   team_id: 'teamId',
   is_captain: 'isCaptain',
   is_substitute: 'isSubstitute',
@@ -660,6 +661,7 @@ function createDbExecutor() {
                   reviewedBy: null,
                   reviewedAt: null,
                   submittedAt: null,
+                  pendingChanges: null,
                   updatedAt: now,
                 }
               : {}),
@@ -1169,17 +1171,18 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
     });
     expect(diffDivSquadRes.statusCode).toBe(200);
 
-    // Owner cannot update metadata on APPROVED team
-    const blockedPatch = await app.inject({
+    // Owner's metadata edit on an APPROVED team waits for an admin
+    const pendingPatch = await app.inject({
       method: 'PATCH',
       url: `/api/v1/teams/${team1Id}`,
       headers: { authorization: cap1Auth.authorization },
-      payload: { teamName: 'Should Fail' },
+      payload: { teamName: 'Waiting Name' },
     });
-    expect(blockedPatch.statusCode).toBe(403);
-    expect(blockedPatch.json().error.code).toBe('TEAM_NOT_EDITABLE');
+    expect(pendingPatch.statusCode).toBe(200);
+    expect(pendingPatch.json().data.teamName).not.toBe('Waiting Name');
+    expect(pendingPatch.json().data.pendingChanges.details).toEqual({ teamName: 'Waiting Name' });
 
-    // Owner CAN edit squad on APPROVED team before squadLockAt
+    // Owner CAN request a new squad on APPROVED team before squadLockAt
     mockStore.eventConfigs[0]!.squadLockAt = new Date(Date.now() + 3600_000);
     const unlockedSquad = await app.inject({
       method: 'PUT',
@@ -1369,14 +1372,6 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       headers: { authorization: scorerAuth.authorization },
     });
     expect(scorerDownload.statusCode).toBe(403);
-
-    // Submit without squad fails
-    const noSquadSubmit = await app.inject({
-      method: 'POST',
-      url: `/api/v1/teams/${teamId}/submit`,
-      headers: { authorization: cap1Auth.authorization },
-    });
-    expect(noSquadSubmit.statusCode).toBe(400);
 
     // Add valid squad and submit -> PENDING_VERIFICATION + audit log + email
     await app.inject({
@@ -1860,15 +1855,160 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       expect((await submit(data.teams[1].id, '19980000000')).statusCode).toBe(200);
     });
 
-    it('blocks submission until the full plan price is paid', async () => {
-      const { data } = (await createPlan('COMBO', comboTeams)).json();
-      await pay(data.teams[0].id, 30000);
-      const short = await submit(data.teams[1].id, '19990000000');
-      expect(short.statusCode).toBe(400);
-      expect(short.json().error.details[0].issue).toBe('PLAN_PAYMENT_INCOMPLETE');
+    async function asAdmin(method: 'POST' | 'GET', url: string, payload?: object) {
+      const { authorization } = await createBearerAuthHeader({ userId: ADMIN_ID, role: 'ADMIN' });
+      return app.inject({ method, url: `/api/v1/admin${url}`, headers: { authorization }, payload });
+    }
+    const approve = (teamId: string) =>
+      asAdmin('POST', `/teams/${teamId}/review`, { decision: 'APPROVE' });
 
-      await pay(data.teams[1].id, 20000);
-      expect((await submit(data.teams[1].id, '19990000000')).statusCode).toBe(200);
+    it('accepts a submission before payment, but approval needs the full plan price', async () => {
+      const { data } = (await createPlan('COMBO', comboTeams)).json();
+      const teamId = data.teams[1].id;
+      expect((await submit(teamId, '19990000000')).statusCode).toBe(200);
+      expect((await approve(teamId)).json().error.code).toBe('PAYMENT_SLIP_REQUIRED');
+
+      // Slips can still be uploaded after submitting, and count for the whole plan.
+      const admin = { userId: ADMIN_ID, role: 'ADMIN' } as const;
+      expect((await pay(teamId, 30000)).statusCode).toBe(201);
+      const short = await approve(teamId);
+      expect(short.statusCode).toBe(409);
+      expect(short.json().error.code).toBe('PLAN_PAYMENT_INCOMPLETE');
+
+      await pay(data.teams[0].id, 20000, admin);
+      expect((await approve(teamId)).statusCode).toBe(200);
+    });
+
+    describe('incomplete squads and edits after submitting', () => {
+      const captain = { userId: CAPTAIN_1_ID };
+      const stored = (id: string) => mockStore.teams.find((team) => team.id === id)!;
+      const squadOf = (id: string) =>
+        mockStore.players.filter((player) => player.teamId === id).map((p) => p.fullName);
+
+      async function asCaptain(method: 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) {
+        const { authorization } = await createBearerAuthHeader(captain);
+        return app.inject({ method, url: `/api/v1${url}`, headers: { authorization }, payload });
+      }
+      const putSquad = (id: string, squad: object[]) =>
+        asCaptain('PUT', `/teams/${id}/players`, { players: squad });
+      const patch = (id: string, details: object) => asCaptain('PATCH', `/teams/${id}`, details);
+      const reviewChanges = (id: string, body: object) =>
+        asAdmin('POST', `/teams/${id}/changes/review`, {
+          requestedAt: stored(id).pendingChanges?.requestedAt,
+          ...body,
+        });
+
+      async function submittedTeam() {
+        const { data } = (await createPlan('SINGLE_MENS', [comboTeams[0]!])).json();
+        const id = data.teams[0].id as string;
+        expect((await asCaptain('POST', `/teams/${id}/submit`)).statusCode).toBe(200);
+        return id;
+      }
+
+      it('submits with no players, and saves a partial squad with unknown IDs', async () => {
+        const { data } = (await createPlan('COMBO', comboTeams)).json();
+        expect((await asCaptain('POST', `/teams/${data.teams[0].id}/submit`)).statusCode).toBe(200);
+
+        const partial = [
+          { fullName: 'Known Name', role: 'BATTER', identifierType: 'NIC' },
+          { fullName: 'Another Name', role: 'BOWLER', identifierType: 'NIC', identifierNumber: '' },
+        ];
+        // Two players without an ID are not duplicates of each other.
+        const saved = await putSquad(data.teams[1].id, partial);
+        expect(saved.statusCode).toBe(200);
+        expect(saved.json().data.players[0].identifierNumber).toBe('');
+        expect((await asCaptain('POST', `/teams/${data.teams[1].id}/submit`)).statusCode).toBe(200);
+      });
+
+      it('keeps the team unchanged until an admin accepts the edits', async () => {
+        const id = await submittedTeam();
+        const squad = buildValidPlayers('19990000000').slice(0, 3);
+        const put = await putSquad(id, squad);
+        expect(put.statusCode).toBe(200);
+        expect(put.json().data.players).toEqual([]);
+        expect((await patch(id, { teamName: 'New Name', captainPhone: '+94770001111' })).statusCode).toBe(200);
+
+        expect(stored(id).teamName).toBe('Acme Men');
+        expect(squadOf(id)).toEqual([]);
+        expect(stored(id).pendingChanges).toMatchObject({
+          details: { teamName: 'New Name', captainPhone: '+94770001111' },
+          players: [{ fullName: 'Player 1' }, { fullName: 'Player 2' }, { fullName: 'Player 3' }],
+        });
+
+        const accepted = await reviewChanges(id, { decision: 'ACCEPT' });
+        expect(accepted.statusCode).toBe(200);
+        expect(accepted.json().data).toMatchObject({
+          status: 'PENDING_VERIFICATION',
+          teamName: 'New Name',
+          captainPhone: '+94770001111',
+          pendingChanges: null,
+        });
+        expect(squadOf(id)).toEqual(['Player 1', 'Player 2', 'Player 3']);
+        expect(mockStore.auditLogs.at(-1)).toMatchObject({
+          action: 'TEAM_EDIT_ACCEPTED',
+          actorUserId: ADMIN_ID,
+        });
+      });
+
+      it('drops declined edits and shows the captain why', async () => {
+        const id = await submittedTeam();
+        await patch(id, { teamName: 'Bad Name' });
+        expect((await reviewChanges(id, { decision: 'DECLINE' })).statusCode).toBe(400);
+        const res = await reviewChanges(id, { decision: 'DECLINE', notes: 'Pick another name' });
+        expect(res.statusCode).toBe(200);
+        expect(stored(id)).toMatchObject({
+          teamName: 'Acme Men',
+          pendingChanges: null,
+          reviewNotes: 'Pick another name',
+        });
+      });
+
+      it('does not let an admin accept edits newer than the ones reviewed', async () => {
+        const id = await submittedTeam();
+        await patch(id, { teamName: 'First' });
+        const seen = stored(id).pendingChanges!.requestedAt;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await patch(id, { teamName: 'Second' });
+
+        const stale = await reviewChanges(id, { decision: 'ACCEPT', requestedAt: seen });
+        expect(stale.statusCode).toBe(409);
+        expect(stale.json().error.code).toBe('PENDING_CHANGES_OUTDATED');
+        expect(stored(id).teamName).toBe('Acme Men');
+      });
+
+      it('clears the request when the captain changes the value back', async () => {
+        const id = await submittedTeam();
+        await patch(id, { teamName: 'Oops' });
+        await patch(id, { teamName: 'Acme Men' });
+        expect(stored(id).pendingChanges).toBeNull();
+      });
+
+      it('lets only admins accept edits, and applies admin edits at once', async () => {
+        const id = await submittedTeam();
+        await patch(id, { teamName: 'Mine' });
+        for (const actor of [captain, { userId: REVIEWER_ID, role: 'REVIEWER' as const }]) {
+          const { authorization } = await createBearerAuthHeader(actor);
+          const res = await app.inject({
+            method: 'POST',
+            url: `/api/v1/admin/teams/${id}/changes/review`,
+            headers: { authorization },
+            payload: { decision: 'ACCEPT', requestedAt: stored(id).pendingChanges!.requestedAt },
+          });
+          expect(res.statusCode).toBe(403);
+        }
+
+        const { authorization } = await createBearerAuthHeader({ userId: ADMIN_ID, role: 'ADMIN' });
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v1/teams/${id}`,
+          headers: { authorization },
+          payload: { captainName: 'Set By Admin' },
+        });
+        expect(stored(id)).toMatchObject({
+          captainName: 'Set By Admin',
+          pendingChanges: { details: { teamName: 'Mine' } },
+        });
+      });
     });
 
     it('lets an admin complete and submit a captain draft after registration closes', async () => {
@@ -1889,9 +2029,6 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
           url: `/api/v1/teams/${id}/submit`,
           headers: { authorization },
         });
-
-      // The squad and payment rules still apply to an admin.
-      expect((await submitAsAdmin(data.teams[1].id)).statusCode).toBe(400);
 
       const renamed = await app.inject({
         method: 'PATCH',
@@ -1929,9 +2066,10 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       expect(mockStore.teams[0]).toMatchObject({ status: 'APPROVED', planTotalLkr: 50000 });
 
       const womens = data.teams[1].id;
-      expect((await submit(womens, '19990000000')).statusCode).toBe(400);
-      await pay(womens, 20000);
       expect((await submit(womens, '19990000000')).statusCode).toBe(200);
+      expect((await approve(womens)).json().error.code).toBe('PLAN_PAYMENT_INCOMPLETE');
+      await pay(womens, 20000, { userId: ADMIN_ID, role: 'ADMIN' });
+      expect((await approve(womens)).statusCode).toBe(200);
     });
 
     it('registers a Bronze plan at the partnership price and requires full payment', async () => {
@@ -1945,9 +2083,8 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       expect(data.teams.map((t: Team) => t.feeAmountLkr)).toEqual([40000, 40000]);
 
       await pay(data.teams[0].id, 55000);
-      const short = await submit(data.teams[0].id, '19990000000');
-      expect(short.statusCode).toBe(400);
-      expect(short.json().error.details[0].issue).toBe('PLAN_PAYMENT_INCOMPLETE');
+      expect((await submit(data.teams[0].id, '19990000000')).statusCode).toBe(200);
+      expect((await approve(data.teams[0].id)).json().error.code).toBe('PLAN_PAYMENT_INCOMPLETE');
     });
 
     it('upgrades from a plain plan to a Bronze plan for the difference', async () => {
@@ -2107,9 +2244,10 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
 
         const newId = data.teams[1].id;
         expect(slipsOf(newId)).toHaveLength(1);
-        expect((await submit(newId, '19980000000')).statusCode).toBe(400);
-        await pay(newId, 50000);
         expect((await submit(newId, '19980000000')).statusCode).toBe(200);
+        expect((await approve(newId)).json().error.code).toBe('PLAN_PAYMENT_INCOMPLETE');
+        await pay(newId, 50000);
+        expect((await approve(newId)).statusCode).toBe(200);
       });
 
       it('moves to a smaller plan, withdraws the team left out, and keeps its payment', async () => {
