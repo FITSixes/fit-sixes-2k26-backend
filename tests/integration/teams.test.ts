@@ -1809,10 +1809,14 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
       });
     });
 
-    async function pay(teamId: string, paidAmountLkr: number) {
+    async function pay(
+      teamId: string,
+      paidAmountLkr: number,
+      actor: Parameters<typeof createBearerAuthHeader>[0] = { userId: CAPTAIN_1_ID },
+    ) {
       const stagingKey = `staging/slips/${randomUUID()}.jpg`;
       mockStagingBlobs.set(stagingKey, await createSampleJpegBuffer());
-      const { authorization } = await createBearerAuthHeader({ userId: CAPTAIN_1_ID });
+      const { authorization } = await createBearerAuthHeader(actor);
       return app.inject({
         method: 'POST',
         url: `/api/v1/teams/${teamId}/payment-slips`,
@@ -1865,6 +1869,47 @@ describe('Teams & Payment Slips Integration (/api/v1/teams/*, /api/v1/payment-sl
 
       await pay(data.teams[1].id, 20000);
       expect((await submit(data.teams[1].id, '19990000000')).statusCode).toBe(200);
+    });
+
+    it('lets an admin complete and submit a captain draft after registration closes', async () => {
+      const { data } = (await createPlan('COMBO', comboTeams)).json();
+      const teamId = data.teams[0].id;
+      mockStore.eventConfigs[0]!.registrationCloseAt = new Date(Date.now() - 1000);
+
+      const late = await submit(teamId, '19990000000');
+      expect(late.statusCode).toBe(403);
+      expect(late.json().error.code).toBe('REGISTRATION_CLOSED');
+
+      const admin = { userId: ADMIN_ID, role: 'ADMIN' } as const;
+      const { authorization } = await createBearerAuthHeader(admin);
+      expect((await pay(teamId, 50000, admin)).statusCode).toBe(201);
+      const submitAsAdmin = (id: string) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/v1/teams/${id}/submit`,
+          headers: { authorization },
+        });
+
+      // The squad and payment rules still apply to an admin.
+      expect((await submitAsAdmin(data.teams[1].id)).statusCode).toBe(400);
+
+      const renamed = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/teams/${teamId}`,
+        headers: { authorization },
+        payload: { teamName: 'Fixed By Committee' },
+      });
+      expect(renamed.statusCode).toBe(200);
+
+      const res = await submitAsAdmin(teamId);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data).toMatchObject({
+        status: 'PENDING_VERIFICATION',
+        teamName: 'Fixed By Committee',
+      });
+      expect(
+        mockStore.auditLogs.find((a) => a.action === 'TEAM_SUBMITTED' && a.entityId === teamId),
+      ).toMatchObject({ actorUserId: ADMIN_ID });
     });
 
     it('upgrades an approved single team to a combo for the difference', async () => {

@@ -1205,7 +1205,10 @@ export async function submitTeam(
 
     const now = new Date();
     const config = await getEventConfigForEdition(tx, team.editionYear);
-    assertRegistrationWindowOpen(config, now);
+    // The committee can still complete a captain's draft after registration closes.
+    if (role !== 'ADMIN') {
+      assertRegistrationWindowOpen(config, now);
+    }
     const divisionRule = getEnabledDivisionRule(config, team.division);
 
     await tx.execute(
