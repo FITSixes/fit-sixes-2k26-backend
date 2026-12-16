@@ -42,9 +42,68 @@ export interface DrawMatchResult {
 }
 
 export interface DrawState {
-  /** Approved teams that have no opponent yet. */
-  undrawnTeams: DrawTeam[];
+  /** Approved teams that have no opponent yet, each with the teams it can draw now. */
+  undrawnTeams: (DrawTeam & { opponentIds: string[] })[];
   matches: DrawMatchResult[];
+}
+
+/** "OKLO (Pvt) Ltd" and "OKLO Private Limited" are the same company. */
+function normalizeCompanyName(name: string): string {
+  const words = name.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const legalWords = new Set(['pvt', 'private', 'ltd', 'limited', 'plc', 'inc', 'llc']);
+  return words.filter((word) => !legalWords.has(word)).join(' ') || name.trim().toLowerCase();
+}
+
+/**
+ * Groups teams that must not play each other: company teams with the same company name, plan or
+ * captain account. University teams are not grouped.
+ */
+export function groupByCompany(candidates: Team[]): Team[][] {
+  let groups: { keys: Set<string>; members: Team[] }[] = [];
+  for (const team of candidates) {
+    const isCompany = team.division.endsWith('_INDUSTRY');
+    const keys = isCompany
+      ? [
+          `name:${normalizeCompanyName(team.organizationName)}`,
+          `captain:${team.captainUserId}`,
+          ...(team.registrationGroupId ? [`plan:${team.registrationGroupId}`] : []),
+        ]
+      : [`team:${team.id}`];
+    const merged = { keys: new Set(keys), members: [team] };
+    groups = groups.filter((group) => {
+      if (!keys.some((key) => group.keys.has(key))) return true;
+      group.keys.forEach((key) => merged.keys.add(key));
+      merged.members.unshift(...group.members);
+      return false;
+    });
+    groups.push(merged);
+  }
+  return groups.map((group) => group.members);
+}
+
+/**
+ * Teams the given team can draw: same gender, other company. Opponents that would leave only
+ * same-company teams to pair at the end are skipped while there is another choice.
+ */
+export function getOpponents(team: Team, undrawn: Team[]): Team[] {
+  const pool = undrawn.filter(
+    (candidate) => getCategory(candidate.division) === getCategory(team.division),
+  );
+  const groups = groupByCompany(pool);
+  const ownCompany = groups.find((group) => group.some((member) => member.id === team.id)) ?? [];
+  const allowed = pool.filter((candidate) => !ownCompany.includes(candidate));
+
+  // The rest can still all be paired if no company holds more than half of them.
+  const restCount = pool.length - 2;
+  const safe = allowed.filter((opponent) =>
+    groups.every((group) => {
+      const left = group.filter(
+        (member) => member.id !== team.id && member.id !== opponent.id,
+      ).length;
+      return left <= Math.ceil(restCount / 2);
+    }),
+  );
+  return safe.length > 0 ? safe : allowed;
 }
 
 function toDrawTeam(team: Team): DrawTeam {
@@ -85,7 +144,10 @@ export async function getDraw(): Promise<DrawState> {
   const teamsById = new Map(allTeams.map((team) => [team.id, team]));
 
   return {
-    undrawnTeams: undrawn.map(toDrawTeam),
+    undrawnTeams: undrawn.map((team) => ({
+      ...toDrawTeam(team),
+      opponentIds: getOpponents(team, undrawn).map((opponent) => opponent.id),
+    })),
     matches: matches.flatMap((match) => {
       const teamA = teamsById.get(match.teamAId);
       const teamB = teamsById.get(match.teamBId);
@@ -127,11 +189,7 @@ export async function drawOpponent(
       throw new ConflictError('This team already has an opponent', undefined, 'TEAM_ALREADY_DRAWN');
     }
 
-    const opponents = undrawn.filter(
-      (candidate) =>
-        candidate.id !== teamId &&
-        getCategory(candidate.division) === getCategory(team.division),
-    );
+    const opponents = getOpponents(team, undrawn);
     const opponent = opponents.length > 0 ? opponents[randomInt(opponents.length)] : undefined;
     if (!opponent) {
       throw new ConflictError(

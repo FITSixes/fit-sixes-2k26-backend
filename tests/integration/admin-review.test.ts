@@ -965,6 +965,8 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       const added = Array.from({ length: count }, (_, i) => ({
         ...base,
         id: randomUUID(),
+        captainUserId: randomUUID(),
+        organizationName: `Org ${randomUUID()}`,
         teamName: `Draw ${changes.division ?? ''} ${changes.status ?? ''} ${i}`,
         division: 'MENS_UNIVERSITY' as const,
         status: 'APPROVED' as const,
@@ -973,13 +975,14 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       store.teams.push(...added);
       return added.map((team) => team.id);
     };
+    let calls = 0;
     const call = (method: 'GET' | 'POST' | 'DELETE', path = '', payload?: object) =>
       app.inject({
         method,
         url: `/api/v1/admin/draw${path}`,
         headers: { authorization: adminAuth },
         payload,
-        remoteAddress: '10.0.0.9', // its own rate limit
+        remoteAddress: `10.1.${calls >> 8}.${calls++ & 255}`, // no shared rate limit
       });
     const undrawn = async () =>
       (await call('GET')).json().data.undrawnTeams.map((team: { id: string }) => team.id);
@@ -1037,6 +1040,48 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
         expect((await call('DELETE', `/${match.id}`)).statusCode).toBe(204);
       }
       expect(picked).toEqual(new Set(ids.slice(1)));
+    });
+
+    it('never pairs two teams of one company, and never leaves them as the last pair', async () => {
+      const company = (organizationName: string, changes: Partial<Team> = {}) =>
+        addTeams(1, { division: 'MENS_INDUSTRY', organizationName, ...changes })[0]!;
+      const plan = randomUUID();
+      for (let round = 0; round < 8; round++) {
+        store.teams = store.teams.filter((team) => team.status !== 'APPROVED');
+        store.drawMatches = [];
+        const pairs = [
+          [company('OKLO Private Limited'), company('oklo (Pvt) Ltd')],
+          [
+            company('Renamed A', { registrationGroupId: plan }),
+            company('Renamed B', { registrationGroupId: plan }),
+          ],
+        ];
+        // The teams without a colleague are drawn first, which is the risky order.
+        const others = [...addTeams(1), company('Single')];
+        for (const teamId of [...others, ...pairs.flat()]) {
+          if (!(await undrawn()).includes(teamId)) continue;
+          expect((await call('POST', '', { teamId })).statusCode).toBe(201);
+        }
+        expect(store.drawMatches).toHaveLength(3);
+        for (const [a, b] of pairs) {
+          expect(
+            store.drawMatches.some((m) => [a, b].includes(m.teamAId) && [a, b].includes(m.teamBId)),
+          ).toBe(false);
+        }
+      }
+    });
+
+    it('says there is nobody left when only one company remains', async () => {
+      const ids = addTeams(2, { division: 'MENS_INDUSTRY', organizationName: 'OKLO' });
+      const res = await call('POST', '', { teamId: ids[0] });
+      expect(res.json().error.code).toBe('NO_OPPONENTS_LEFT');
+      const { undrawnTeams } = (await call('GET')).json().data;
+      expect(undrawnTeams.map((team: { opponentIds: string[] }) => team.opponentIds)).toEqual([[], []]);
+    });
+
+    it('lets two teams of one university play each other', async () => {
+      const ids = addTeams(2, { organizationName: 'University of Moratuwa' });
+      expect((await call('POST', '', { teamId: ids[0] })).statusCode).toBe(201);
     });
 
     it('rejects teams that are not approved or do not exist', async () => {
