@@ -11,7 +11,9 @@ import {
   deleteMediaHandler,
   deletePartnerHandler,
   deleteWinnerHandler,
+  drawOpponentHandler,
   finalizeUploadHandler,
+  getDrawHandler,
   getEventConfigHandler,
   getTeamDetailHandler,
   listAnnouncementsHandler,
@@ -24,8 +26,10 @@ import {
   listWinnersHandler,
   presignMediaHandler,
   presignUploadHandler,
+  resetDrawHandler,
   reviewTeamChangesHandler,
   reviewTeamHandler,
+  undoDrawMatchHandler,
   updateAnnouncementHandler,
   updateEventConfigHandler,
   updateMediaHandler,
@@ -47,10 +51,13 @@ import {
   createAnnouncementSchema,
   createPartnerSchema,
   createWinnerSchema,
+  drawMatchIdParamsSchema,
+  drawOpponentSchema,
   mediaIdParamsSchema,
   partnerIdParamsSchema,
   presignMediaSchema,
   presignUploadSchema,
+  resetDrawQuerySchema,
   reviewTeamChangesSchema,
   reviewTeamSchema,
   statIdParamsSchema,
@@ -93,6 +100,16 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     updateEventConfigHandler,
+  );
+
+  // Team draw (spin the wheel)
+  typedApp.get('/draw', getDrawHandler);
+  typedApp.post('/draw', { schema: { body: drawOpponentSchema } }, drawOpponentHandler);
+  typedApp.delete('/draw', { schema: { querystring: resetDrawQuerySchema } }, resetDrawHandler);
+  typedApp.delete(
+    '/draw/:matchId',
+    { schema: { params: drawMatchIdParamsSchema } },
+    undoDrawMatchHandler,
   );
 
   // Winners CRUD

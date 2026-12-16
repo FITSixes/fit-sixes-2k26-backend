@@ -6,6 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import {
   announcements,
   auditLogs,
+  drawMatches,
   eventConfigs,
   mediaAssets,
   partners,
@@ -19,6 +20,7 @@ import {
   type Announcement,
   type AuditLog,
   type DivisionsConfig,
+  type DrawMatch,
   type EventConfig,
   type MediaAsset,
   type Partner,
@@ -46,6 +48,7 @@ interface ReviewStore {
   partners: Partner[];
   announcements: Announcement[];
   auditLogs: AuditLog[];
+  drawMatches: DrawMatch[];
 }
 
 const SNAKE_TO_CAMEL: Record<string, string> = {
@@ -707,6 +710,7 @@ function createInitialStore(): ReviewStore {
     partners: [],
     announcements: [],
     auditLogs: [],
+    drawMatches: [],
   };
 }
 
@@ -730,6 +734,7 @@ function getTableRows(table: unknown): Record<string, unknown>[] {
   if (table === partners) return store.partners as unknown as Record<string, unknown>[];
   if (table === announcements) return store.announcements as unknown as Record<string, unknown>[];
   if (table === auditLogs) return store.auditLogs as unknown as Record<string, unknown>[];
+  if (table === drawMatches) return store.drawMatches as unknown as Record<string, unknown>[];
   throw new Error('Unsupported table in admin review DB mock');
 }
 
@@ -829,6 +834,14 @@ function createExecutor() {
         };
       },
     }),
+    delete: (table: unknown) => ({
+      where: (cond: SQL) => {
+        const rows = getTableRows(table);
+        const deleted = rows.filter((row) => matchesWhere(row, cond));
+        for (const row of deleted) rows.splice(rows.indexOf(row), 1);
+        return { returning: () => Promise.resolve(deleted) };
+      },
+    }),
     update: (table: unknown) => ({
       set: (updates: Record<string, unknown>) => ({
         where: (cond: SQL) => {
@@ -860,6 +873,7 @@ vi.mock('../../src/db/index.js', () => {
         players: store.players.map((p) => ({ ...p })),
         paymentSlips: store.paymentSlips.map((s) => ({ ...s })),
         auditLogs: store.auditLogs.map((a) => ({ ...a })),
+        drawMatches: store.drawMatches.map((m) => ({ ...m })),
       };
       try {
         return await fn(createExecutor());
@@ -943,6 +957,115 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
     sentApprovedEmails.length = 0;
     sentChangesEmails.length = 0;
     sentRejectedEmails.length = 0;
+  });
+
+  describe('Team draw (/api/v1/admin/draw)', () => {
+    const addTeams = (count: number, changes: Partial<Team> = {}) => {
+      const base = store.teams.find((team) => team.id === TEAM_APPROVED_ID)!;
+      const added = Array.from({ length: count }, (_, i) => ({
+        ...base,
+        id: randomUUID(),
+        teamName: `Draw ${changes.division ?? ''} ${changes.status ?? ''} ${i}`,
+        division: 'MENS_UNIVERSITY' as const,
+        status: 'APPROVED' as const,
+        ...changes,
+      }));
+      store.teams.push(...added);
+      return added.map((team) => team.id);
+    };
+    const call = (method: 'GET' | 'POST' | 'DELETE', path = '', payload?: object) =>
+      app.inject({
+        method,
+        url: `/api/v1/admin/draw${path}`,
+        headers: { authorization: adminAuth },
+        payload,
+        remoteAddress: '10.0.0.9', // its own rate limit
+      });
+    const undrawn = async () =>
+      (await call('GET')).json().data.undrawnTeams.map((team: { id: string }) => team.id);
+
+    beforeEach(() => {
+      store.teams = store.teams.filter((team) => team.division !== 'MENS_UNIVERSITY');
+    });
+
+    it('is only for admins', async () => {
+      for (const authorization of [reviewerAuth, captainAuth]) {
+        for (const method of ['GET', 'POST', 'DELETE'] as const) {
+          const res = await app.inject({ method, url: '/api/v1/admin/draw', headers: { authorization } });
+          expect(res.statusCode).toBe(403);
+        }
+      }
+    });
+
+    it('draws every team once, only against approved teams of the same division', async () => {
+      const ids = addTeams(5);
+      addTeams(2, { status: 'PENDING_VERIFICATION' });
+      addTeams(2, { division: 'WOMENS_UNIVERSITY' });
+
+      const drawn: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const teamId = ids.find((id) => !drawn.includes(id))!;
+        const res = await call('POST', '', { teamId });
+        expect(res.statusCode).toBe(201);
+        const match = res.json().data;
+        expect(match).toMatchObject({ division: 'MENS_UNIVERSITY', teamA: { id: teamId } });
+        expect(ids).toContain(match.teamB.id);
+        drawn.push(match.teamA.id, match.teamB.id);
+      }
+      expect(new Set(drawn).size).toBe(4);
+
+      // Five teams: the last one has nobody left to play.
+      const last = ids.find((id) => !drawn.includes(id))!;
+      const none = await call('POST', '', { teamId: last });
+      expect(none.statusCode).toBe(409);
+      expect(none.json().error.code).toBe('NO_OPPONENTS_LEFT');
+
+      const again = await call('POST', '', { teamId: drawn[0] });
+      expect(again.json().error.code).toBe('TEAM_ALREADY_DRAWN');
+      expect((await call('GET')).json().data.matches).toHaveLength(2);
+      expect(await undrawn()).toContain(last);
+      expect(await undrawn()).not.toContain(drawn[0]);
+    });
+
+    it('picks opponents at random', async () => {
+      const ids = addTeams(4);
+      const picked = new Set<string>();
+      for (let i = 0; i < 30; i++) {
+        const match = (await call('POST', '', { teamId: ids[0] })).json().data;
+        picked.add(match.teamB.id);
+        expect((await call('DELETE', `/${match.id}`)).statusCode).toBe(204);
+      }
+      expect(picked).toEqual(new Set(ids.slice(1)));
+    });
+
+    it('rejects teams that are not approved or do not exist', async () => {
+      const [pending] = addTeams(1, { status: 'PENDING_VERIFICATION' });
+      expect((await call('POST', '', { teamId: pending })).json().error.code).toBe('TEAM_NOT_APPROVED');
+      expect((await call('POST', '', { teamId: randomUUID() })).statusCode).toBe(404);
+      expect((await call('DELETE', `/${randomUUID()}`)).statusCode).toBe(404);
+    });
+
+    it('undoes one match, and clears one division without touching the others', async () => {
+      const mens = addTeams(4);
+      const womens = addTeams(2, { division: 'WOMENS_UNIVERSITY' });
+      const first = (await call('POST', '', { teamId: mens[0] })).json().data;
+      await call('POST', '', { teamId: womens[0] });
+
+      await call('DELETE', `/${first.id}`);
+      expect(await undrawn()).toEqual(expect.arrayContaining(mens));
+
+      await call('POST', '', { teamId: mens[0] });
+      expect((await call('DELETE', '?division=MENS_UNIVERSITY')).statusCode).toBe(204);
+      expect(store.drawMatches.map((match) => match.division)).toEqual(['WOMENS_UNIVERSITY']);
+      expect((await call('DELETE')).statusCode).toBe(400);
+      expect(store.auditLogs.map((log) => log.action)).toEqual([
+        'DRAW_MATCH_CREATED',
+        'DRAW_MATCH_CREATED',
+        'DRAW_MATCH_DELETED',
+        'DRAW_MATCH_CREATED',
+        'DRAW_MATCH_DELETED',
+      ]);
+    });
   });
 
   describe('RBAC & Cache-Control', () => {

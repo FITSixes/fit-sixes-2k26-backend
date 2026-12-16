@@ -131,6 +131,10 @@ export const updateEventConfigSchema = z.object({
   howToRegisterMd: z.string().optional(),
 });
 
+export const drawOpponentSchema = z.object({ teamId: z.string().uuid() });
+export const drawMatchIdParamsSchema = z.object({ matchId: z.string().uuid() });
+export const resetDrawQuerySchema = z.object({ division: z.enum(divisionEnum.enumValues) });
+
 export const createWinnerSchema = z.object({
   editionYear: z.coerce.number().int().min(2018).max(2100),
   division: z.enum(['MENS', 'WOMENS']),
@@ -388,6 +392,9 @@ export const reviewTeamChangesSchema = z
 
 export type ReviewTeamChangesBody = z.infer<typeof reviewTeamChangesSchema>;
 export type UpdateEventConfigBody = z.infer<typeof updateEventConfigSchema>;
+export type DrawOpponentBody = z.infer<typeof drawOpponentSchema>;
+export type DrawMatchIdParams = z.infer<typeof drawMatchIdParamsSchema>;
+export type ResetDrawQuery = z.infer<typeof resetDrawQuerySchema>;
 export type CreateWinnerBody = z.infer<typeof createWinnerSchema>;
 export type UpdateWinnerBody = z.infer<typeof updateWinnerSchema>;
 export type CreatePartnerBody = z.infer<typeof createPartnerSchema>;

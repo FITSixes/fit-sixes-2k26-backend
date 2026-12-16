@@ -16,8 +16,11 @@ import {
   type CreateAnnouncementBody,
   type CreatePartnerBody,
   type CreateWinnerBody,
+  type DrawMatchIdParams,
+  type DrawOpponentBody,
   type PresignMediaBody,
   type PresignUploadBody,
+  type ResetDrawQuery,
   type ReviewTeamBody,
   type ReviewTeamChangesBody,
   type TeamIdParams,
@@ -38,6 +41,7 @@ import {
   updateAnnouncement,
 } from './announcements.service.js';
 import { listAuditLogs } from './audit-logs.service.js';
+import { drawOpponent, getDraw, resetDraw, undoDrawMatch } from './draw.service.js';
 import { getAdminEventConfig, updateEventConfig } from './event-config.service.js';
 import {
   createMediaFromBuffer,
@@ -129,6 +133,37 @@ export async function reviewTeamChangesHandler(
   const actor = extractAdminActor(request);
   const team = await reviewTeamChanges(request.params.teamId, request.body, actor);
   return success(reply, team);
+}
+
+export async function getDrawHandler(
+  _request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  return success(reply, await getDraw());
+}
+
+export async function drawOpponentHandler(
+  request: FastifyRequest<{ Body: DrawOpponentBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractAdminActor(request);
+  return created(reply, await drawOpponent(request.body.teamId, actor));
+}
+
+export async function undoDrawMatchHandler(
+  request: FastifyRequest<{ Params: DrawMatchIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  await undoDrawMatch(request.params.matchId, extractAdminActor(request));
+  return reply.code(204).send();
+}
+
+export async function resetDrawHandler(
+  request: FastifyRequest<{ Querystring: ResetDrawQuery }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  await resetDraw(request.query.division, extractAdminActor(request));
+  return reply.code(204).send();
 }
 
 export async function listWinnersHandler(
