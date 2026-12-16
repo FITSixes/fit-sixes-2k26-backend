@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import {
   db,
   withTransaction,
@@ -18,10 +18,23 @@ import { writeAuditLog } from '../../services/audit.service.js';
 import { getActiveEventConfig } from '../teams/teams.service.js';
 import { toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
 
+export type DrawCategory = 'MENS' | 'WOMENS';
+
+/** Company and university teams play each other, so only men's and women's draws are separate. */
+const CATEGORY_DIVISIONS: Record<DrawCategory, DivisionKey[]> = {
+  MENS: ['MENS_INDUSTRY', 'MENS_UNIVERSITY'],
+  WOMENS: ['WOMENS_INDUSTRY', 'WOMENS_UNIVERSITY'],
+};
+
+function getCategory(division: DivisionKey): DrawCategory {
+  return CATEGORY_DIVISIONS.MENS.includes(division) ? 'MENS' : 'WOMENS';
+}
+
 export type DrawTeam = Pick<Team, 'id' | 'teamName' | 'organizationName' | 'division'>;
 
 export interface DrawMatchResult {
   id: string;
+  /** Division of the selected team; the opponent can be from the other one. */
   division: DivisionKey;
   teamA: DrawTeam;
   teamB: DrawTeam;
@@ -91,7 +104,7 @@ export async function getDraw(): Promise<DrawState> {
 }
 
 /**
- * Draws a random opponent from the same division for the selected team and saves the pair.
+ * Draws a random opponent, company or university, for the selected team and saves the pair.
  * The pick is made here, not in the browser, so the wheel only shows a result that is already final.
  */
 export async function drawOpponent(
@@ -115,12 +128,14 @@ export async function drawOpponent(
     }
 
     const opponents = undrawn.filter(
-      (candidate) => candidate.id !== teamId && candidate.division === team.division,
+      (candidate) =>
+        candidate.id !== teamId &&
+        getCategory(candidate.division) === getCategory(team.division),
     );
     const opponent = opponents.length > 0 ? opponents[randomInt(opponents.length)] : undefined;
     if (!opponent) {
       throw new ConflictError(
-        'There are no teams left to draw in this division',
+        'There are no teams left to draw',
         undefined,
         'NO_OPPONENTS_LEFT',
       );
@@ -177,16 +192,21 @@ export async function undoDrawMatch(matchId: string, actor: AdminActorContext): 
   });
 }
 
-/** Removes every drawn pair of a division, to start its draw again. */
+/** Removes every drawn pair of the men's or women's draw, to start it again. */
 export async function resetDraw(
-  division: DivisionKey,
+  category: DrawCategory,
   actor: AdminActorContext,
 ): Promise<void> {
   await withTransaction(async (tx) => {
     const { editionYear } = await getActiveEventConfig(tx);
     const deleted = await tx
       .delete(drawMatches)
-      .where(and(eq(drawMatches.editionYear, editionYear), eq(drawMatches.division, division)))
+      .where(
+        and(
+          eq(drawMatches.editionYear, editionYear),
+          inArray(drawMatches.division, CATEGORY_DIVISIONS[category]),
+        ),
+      )
       .returning();
     await writeDeletedAudit(deleted, actor, tx);
   });

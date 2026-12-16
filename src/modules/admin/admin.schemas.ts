@@ -133,7 +133,7 @@ export const updateEventConfigSchema = z.object({
 
 export const drawOpponentSchema = z.object({ teamId: z.string().uuid() });
 export const drawMatchIdParamsSchema = z.object({ matchId: z.string().uuid() });
-export const resetDrawQuerySchema = z.object({ division: z.enum(divisionEnum.enumValues) });
+export const resetDrawQuerySchema = z.object({ category: z.enum(['MENS', 'WOMENS']) });
 
 export const createWinnerSchema = z.object({
   editionYear: z.coerce.number().int().min(2018).max(2100),

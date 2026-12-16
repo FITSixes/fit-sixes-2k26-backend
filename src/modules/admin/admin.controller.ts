@@ -162,7 +162,7 @@ export async function resetDrawHandler(
   request: FastifyRequest<{ Querystring: ResetDrawQuery }>,
   reply: FastifyReply,
 ): Promise<FastifyReply> {
-  await resetDraw(request.query.division, extractAdminActor(request));
+  await resetDraw(request.query.category, extractAdminActor(request));
   return reply.code(204).send();
 }
 

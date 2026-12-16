@@ -961,7 +961,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
 
   describe('Team draw (/api/v1/admin/draw)', () => {
     const addTeams = (count: number, changes: Partial<Team> = {}) => {
-      const base = store.teams.find((team) => team.id === TEAM_APPROVED_ID)!;
+      const base = store.teams[0]!;
       const added = Array.from({ length: count }, (_, i) => ({
         ...base,
         id: randomUUID(),
@@ -985,7 +985,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       (await call('GET')).json().data.undrawnTeams.map((team: { id: string }) => team.id);
 
     beforeEach(() => {
-      store.teams = store.teams.filter((team) => team.division !== 'MENS_UNIVERSITY');
+      store.teams = store.teams.filter((team) => team.status !== 'APPROVED');
     });
 
     it('is only for admins', async () => {
@@ -997,7 +997,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       }
     });
 
-    it('draws every team once, only against approved teams of the same division', async () => {
+    it('draws every team once, only against approved teams', async () => {
       const ids = addTeams(5);
       addTeams(2, { status: 'PENDING_VERIFICATION' });
       addTeams(2, { division: 'WOMENS_UNIVERSITY' });
@@ -1027,8 +1027,9 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       expect(await undrawn()).not.toContain(drawn[0]);
     });
 
-    it('picks opponents at random', async () => {
-      const ids = addTeams(4);
+    it('picks at random from companies and universities, never from the other gender', async () => {
+      const ids = [...addTeams(2), ...addTeams(2, { division: 'MENS_INDUSTRY' })];
+      addTeams(2, { division: 'WOMENS_INDUSTRY' });
       const picked = new Set<string>();
       for (let i = 0; i < 30; i++) {
         const match = (await call('POST', '', { teamId: ids[0] })).json().data;
@@ -1045,8 +1046,8 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       expect((await call('DELETE', `/${randomUUID()}`)).statusCode).toBe(404);
     });
 
-    it('undoes one match, and clears one division without touching the others', async () => {
-      const mens = addTeams(4);
+    it('undoes one match, and clears the men without touching the women', async () => {
+      const mens = [...addTeams(2), ...addTeams(2, { division: 'MENS_INDUSTRY' })];
       const womens = addTeams(2, { division: 'WOMENS_UNIVERSITY' });
       const first = (await call('POST', '', { teamId: mens[0] })).json().data;
       await call('POST', '', { teamId: womens[0] });
@@ -1054,8 +1055,8 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       await call('DELETE', `/${first.id}`);
       expect(await undrawn()).toEqual(expect.arrayContaining(mens));
 
-      await call('POST', '', { teamId: mens[0] });
-      expect((await call('DELETE', '?division=MENS_UNIVERSITY')).statusCode).toBe(204);
+      await call('POST', '', { teamId: mens[3] });
+      expect((await call('DELETE', '?category=MENS')).statusCode).toBe(204);
       expect(store.drawMatches.map((match) => match.division)).toEqual(['WOMENS_UNIVERSITY']);
       expect((await call('DELETE')).statusCode).toBe(400);
       expect(store.auditLogs.map((log) => log.action)).toEqual([
