@@ -7,6 +7,7 @@ import {
   announcements,
   auditLogs,
   drawMatches,
+  drawPlaces,
   eventConfigs,
   mediaAssets,
   partners,
@@ -21,6 +22,7 @@ import {
   type AuditLog,
   type DivisionsConfig,
   type DrawMatch,
+  type DrawPlace,
   type EventConfig,
   type MediaAsset,
   type Partner,
@@ -49,6 +51,7 @@ interface ReviewStore {
   announcements: Announcement[];
   auditLogs: AuditLog[];
   drawMatches: DrawMatch[];
+  drawPlaces: DrawPlace[];
 }
 
 const SNAKE_TO_CAMEL: Record<string, string> = {
@@ -711,6 +714,7 @@ function createInitialStore(): ReviewStore {
     announcements: [],
     auditLogs: [],
     drawMatches: [],
+    drawPlaces: [],
   };
 }
 
@@ -735,6 +739,7 @@ function getTableRows(table: unknown): Record<string, unknown>[] {
   if (table === announcements) return store.announcements as unknown as Record<string, unknown>[];
   if (table === auditLogs) return store.auditLogs as unknown as Record<string, unknown>[];
   if (table === drawMatches) return store.drawMatches as unknown as Record<string, unknown>[];
+  if (table === drawPlaces) return store.drawPlaces as unknown as Record<string, unknown>[];
   throw new Error('Unsupported table in admin review DB mock');
 }
 
@@ -874,6 +879,7 @@ vi.mock('../../src/db/index.js', () => {
         paymentSlips: store.paymentSlips.map((s) => ({ ...s })),
         auditLogs: store.auditLogs.map((a) => ({ ...a })),
         drawMatches: store.drawMatches.map((m) => ({ ...m })),
+        drawPlaces: store.drawPlaces.map((m) => ({ ...m })),
       };
       try {
         return await fn(createExecutor());
@@ -959,7 +965,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
     sentRejectedEmails.length = 0;
   });
 
-  describe('Team draw (/api/v1/admin/draw)', () => {
+  describe('Opponent draw (/api/v1/admin/draw)', () => {
     const addTeams = (count: number, changes: Partial<Team> = {}) => {
       const base = store.teams[0]!;
       const added = Array.from({ length: count }, (_, i) => ({
@@ -968,7 +974,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
         captainUserId: randomUUID(),
         organizationName: `Org ${randomUUID()}`,
         teamName: `Draw ${changes.division ?? ''} ${changes.status ?? ''} ${i}`,
-        division: 'MENS_UNIVERSITY' as const,
+        division: 'WOMENS_UNIVERSITY' as const,
         status: 'APPROVED' as const,
         ...changes,
       }));
@@ -1003,7 +1009,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
     it('draws every team once, only against approved teams', async () => {
       const ids = addTeams(5);
       addTeams(2, { status: 'PENDING_VERIFICATION' });
-      addTeams(2, { division: 'WOMENS_UNIVERSITY' });
+      addTeams(2, { division: 'MENS_UNIVERSITY' });
 
       const drawn: string[] = [];
       for (let i = 0; i < 2; i++) {
@@ -1011,7 +1017,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
         const res = await call('POST', '', { teamId });
         expect(res.statusCode).toBe(201);
         const match = res.json().data;
-        expect(match).toMatchObject({ division: 'MENS_UNIVERSITY', teamA: { id: teamId } });
+        expect(match).toMatchObject({ division: 'WOMENS_UNIVERSITY', teamA: { id: teamId } });
         expect(ids).toContain(match.teamB.id);
         drawn.push(match.teamA.id, match.teamB.id);
       }
@@ -1031,8 +1037,8 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
     });
 
     it('picks at random from companies and universities, never from the other gender', async () => {
-      const ids = [...addTeams(2), ...addTeams(2, { division: 'MENS_INDUSTRY' })];
-      addTeams(2, { division: 'WOMENS_INDUSTRY' });
+      const ids = [...addTeams(2), ...addTeams(2, { division: 'WOMENS_INDUSTRY' })];
+      addTeams(2, { division: 'MENS_INDUSTRY' });
       const picked = new Set<string>();
       for (let i = 0; i < 30; i++) {
         const match = (await call('POST', '', { teamId: ids[0] })).json().data;
@@ -1044,7 +1050,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
 
     it('never pairs two teams of one company, and never leaves them as the last pair', async () => {
       const company = (organizationName: string, changes: Partial<Team> = {}) =>
-        addTeams(1, { division: 'MENS_INDUSTRY', organizationName, ...changes })[0]!;
+        addTeams(1, { division: 'WOMENS_INDUSTRY', organizationName, ...changes })[0]!;
       const plan = randomUUID();
       for (let round = 0; round < 8; round++) {
         store.teams = store.teams.filter((team) => team.status !== 'APPROVED');
@@ -1072,7 +1078,7 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
     });
 
     it('says there is nobody left when only one company remains', async () => {
-      const ids = addTeams(2, { division: 'MENS_INDUSTRY', organizationName: 'OKLO' });
+      const ids = addTeams(2, { division: 'WOMENS_INDUSTRY', organizationName: 'OKLO' });
       const res = await call('POST', '', { teamId: ids[0] });
       expect(res.json().error.code).toBe('NO_OPPONENTS_LEFT');
       const { undrawnTeams } = (await call('GET')).json().data;
@@ -1091,26 +1097,133 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
       expect((await call('DELETE', `/${randomUUID()}`)).statusCode).toBe(404);
     });
 
-    it('undoes one match, and clears the men without touching the women', async () => {
-      const mens = [...addTeams(2), ...addTeams(2, { division: 'MENS_INDUSTRY' })];
-      const womens = addTeams(2, { division: 'WOMENS_UNIVERSITY' });
-      const first = (await call('POST', '', { teamId: mens[0] })).json().data;
-      await call('POST', '', { teamId: womens[0] });
+    it('undoes one match, and clears the women without touching the men', async () => {
+      const women = [...addTeams(2), ...addTeams(2, { division: 'WOMENS_INDUSTRY' })];
+      const men = addTeams(2, { division: 'MENS_UNIVERSITY' });
+      const first = (await call('POST', '', { teamId: women[0] })).json().data;
+      store.drawMatches.push({ ...store.drawMatches[0]!, id: randomUUID(), division: 'MENS_UNIVERSITY', teamAId: men[0]!, teamBId: men[1]! });
 
       await call('DELETE', `/${first.id}`);
-      expect(await undrawn()).toEqual(expect.arrayContaining(mens));
+      expect(await undrawn()).toEqual(expect.arrayContaining(women));
 
-      await call('POST', '', { teamId: mens[3] });
-      expect((await call('DELETE', '?category=MENS')).statusCode).toBe(204);
-      expect(store.drawMatches.map((match) => match.division)).toEqual(['WOMENS_UNIVERSITY']);
+      await call('POST', '', { teamId: women[3] });
+      expect((await call('DELETE', '?category=WOMENS')).statusCode).toBe(204);
+      expect(store.drawMatches.map((match) => match.division)).toEqual(['MENS_UNIVERSITY']);
       expect((await call('DELETE')).statusCode).toBe(400);
       expect(store.auditLogs.map((log) => log.action)).toEqual([
-        'DRAW_MATCH_CREATED',
         'DRAW_MATCH_CREATED',
         'DRAW_MATCH_DELETED',
         'DRAW_MATCH_CREATED',
         'DRAW_MATCH_DELETED',
       ]);
+    });
+  });
+
+  describe("Men's group draw (/api/v1/admin/draw/groups)", () => {
+    const addTeams = (count: number, changes: Partial<Team> = {}) => {
+      const added = Array.from({ length: count }, (_, i) => ({
+        ...store.teams[0]!,
+        id: randomUUID(),
+        captainUserId: randomUUID(),
+        organizationName: `Org ${randomUUID()}`,
+        teamName: `Group team ${i}`,
+        status: 'APPROVED' as const,
+        ...changes,
+      }));
+      store.teams.push(...added);
+      return added.map((team) => team.id);
+    };
+    let calls = 0;
+    const call = (method: 'GET' | 'POST' | 'DELETE', path = '', payload?: object) =>
+      app.inject({
+        method,
+        url: `/api/v1/admin/draw/groups${path}`,
+        headers: { authorization: adminAuth },
+        payload,
+        remoteAddress: `10.2.${calls >> 8}.${calls++ & 255}`, // no shared rate limit
+      });
+    const state = async () => (await call('GET')).json().data;
+
+    beforeEach(() => {
+      store.teams = store.teams.filter((team) => team.status !== 'APPROVED');
+    });
+
+    it('is only for admins, and the opponent draw no longer takes men', async () => {
+      const [teamId] = addTeams(2);
+      for (const authorization of [reviewerAuth, captainAuth]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/draw/groups',
+          headers: { authorization },
+          payload: { teamId },
+        });
+        expect(res.statusCode).toBe(403);
+      }
+      const old = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/draw',
+        headers: { authorization: adminAuth },
+        payload: { teamId },
+      });
+      expect(old.json().error.code).toBe('MENS_USE_GROUP_DRAW');
+    });
+
+    it('gives companies and universities a place each, and ignores women and drafts', async () => {
+      const ids = [...addTeams(10), ...addTeams(12, { division: 'MENS_UNIVERSITY' })];
+      addTeams(2, { division: 'WOMENS_INDUSTRY' });
+      addTeams(2, { status: 'DRAFT' });
+      expect((await state()).openPlaces).toHaveLength(22);
+
+      for (const teamId of ids) {
+        const allowed = (await state()).undrawnTeams.find(
+          (team: { id: string }) => team.id === teamId,
+        ).places;
+        const res = await call('POST', '', { teamId });
+        expect(res.statusCode).toBe(201);
+        expect(allowed).toContain(res.json().data.place);
+      }
+      const done = await state();
+      expect(done).toMatchObject({ undrawnTeams: [], openPlaces: [] });
+      expect(new Set(done.drawn.map((entry: { place: string }) => entry.place)).size).toBe(22);
+
+      const again = await call('POST', '', { teamId: ids[0] });
+      expect(again.json().error.code).toBe('TEAM_ALREADY_DRAWN');
+    });
+
+    it('undoes one team, clears all, and frees the place of a withdrawn team', async () => {
+      const ids = addTeams(16);
+      const places: string[] = [];
+      for (const teamId of ids) places.push((await call('POST', '', { teamId })).json().data.place);
+
+      expect((await call('DELETE', `/${ids[3]}`)).statusCode).toBe(204);
+      expect((await state()).openPlaces).toEqual([places[3]]);
+      expect((await call('DELETE', `/${ids[3]}`)).statusCode).toBe(404);
+
+      store.teams.find((team) => team.id === ids[5])!.status = 'WITHDRAWN';
+      const [late] = addTeams(1);
+      for (const teamId of [ids[3], late]) {
+        expect((await call('POST', '', { teamId })).statusCode).toBe(201);
+      }
+      const { drawn } = await state();
+      expect(drawn.map((entry: { place: string }) => entry.place).sort()).toEqual(places.sort());
+
+      expect((await call('DELETE')).statusCode).toBe(204);
+      expect(store.drawPlaces).toEqual([]);
+      expect(store.auditLogs.filter((log) => log.action === 'DRAW_PLACE_CREATED')).toHaveLength(18);
+      expect(store.auditLogs.filter((log) => log.action === 'DRAW_PLACE_DELETED')).toHaveLength(18);
+    });
+
+    it('rejects drafts, women, unknown teams, and a 33rd team', async () => {
+      const [draft] = addTeams(1, { status: 'DRAFT' });
+      const [women] = addTeams(1, { division: 'WOMENS_INDUSTRY' });
+      for (const teamId of [draft, women]) {
+        expect((await call('POST', '', { teamId })).json().error.code).toBe('TEAM_NOT_APPROVED');
+      }
+      expect((await call('POST', '', { teamId: randomUUID() })).statusCode).toBe(404);
+
+      const ids = addTeams(33);
+      for (const teamId of ids.slice(0, 32)) await call('POST', '', { teamId });
+      expect((await call('POST', '', { teamId: ids[32] })).json().error.code).toBe('NO_PLACES_LEFT');
     });
   });
 

@@ -15,6 +15,7 @@ export * from './teams.js';
 export * from './players.js';
 export * from './payment-slips.js';
 export * from './draw-matches.js';
+export * from './draw-places.js';
 
 import { announcements } from './announcements.js';
 import { auditLogs } from './audit-logs.js';

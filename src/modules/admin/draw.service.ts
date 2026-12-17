@@ -30,6 +30,10 @@ function getCategory(division: DivisionKey): DrawCategory {
   return CATEGORY_DIVISIONS.MENS.includes(division) ? 'MENS' : 'WOMENS';
 }
 
+export function isMensTeam(team: Team): boolean {
+  return getCategory(team.division) === 'MENS';
+}
+
 export type DrawTeam = Pick<Team, 'id' | 'teamName' | 'organizationName' | 'division'>;
 
 export interface DrawMatchResult {
@@ -106,7 +110,7 @@ export function getOpponents(team: Team, undrawn: Team[]): Team[] {
   return safe.length > 0 ? safe : allowed;
 }
 
-function toDrawTeam(team: Team): DrawTeam {
+export function toDrawTeam(team: Team): DrawTeam {
   return {
     id: team.id,
     teamName: team.teamName,
@@ -184,6 +188,13 @@ export async function drawOpponent(
     }
     if (team.status !== 'APPROVED') {
       throw new ConflictError('Only approved teams can be drawn', undefined, 'TEAM_NOT_APPROVED');
+    }
+    if (isMensTeam(team)) {
+      throw new ConflictError(
+        "Men's teams are drawn into groups now. Refresh the page.",
+        undefined,
+        'MENS_USE_GROUP_DRAW',
+      );
     }
     if (!undrawn.some((candidate) => candidate.id === teamId)) {
       throw new ConflictError('This team already has an opponent', undefined, 'TEAM_ALREADY_DRAWN');

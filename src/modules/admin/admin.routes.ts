@@ -12,8 +12,10 @@ import {
   deletePartnerHandler,
   deleteWinnerHandler,
   drawOpponentHandler,
+  drawPlaceHandler,
   finalizeUploadHandler,
   getDrawHandler,
+  getGroupDrawHandler,
   getEventConfigHandler,
   getTeamDetailHandler,
   listAnnouncementsHandler,
@@ -27,9 +29,11 @@ import {
   presignMediaHandler,
   presignUploadHandler,
   resetDrawHandler,
+  resetGroupDrawHandler,
   reviewTeamChangesHandler,
   reviewTeamHandler,
   undoDrawMatchHandler,
+  undoDrawPlaceHandler,
   updateAnnouncementHandler,
   updateEventConfigHandler,
   updateMediaHandler,
@@ -102,7 +106,17 @@ const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
     updateEventConfigHandler,
   );
 
-  // Team draw (spin the wheel)
+  // Men's knockout draw: the wheel gives each team a place in a group
+  typedApp.get('/draw/groups', getGroupDrawHandler);
+  typedApp.post('/draw/groups', { schema: { body: drawOpponentSchema } }, drawPlaceHandler);
+  typedApp.delete('/draw/groups', resetGroupDrawHandler);
+  typedApp.delete(
+    '/draw/groups/:teamId',
+    { schema: { params: teamIdParamsSchema } },
+    undoDrawPlaceHandler,
+  );
+
+  // Women's draw: the wheel picks an opponent
   typedApp.get('/draw', getDrawHandler);
   typedApp.post('/draw', { schema: { body: drawOpponentSchema } }, drawOpponentHandler);
   typedApp.delete('/draw', { schema: { querystring: resetDrawQuerySchema } }, resetDrawHandler);

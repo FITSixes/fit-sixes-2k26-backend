@@ -42,6 +42,12 @@ import {
 } from './announcements.service.js';
 import { listAuditLogs } from './audit-logs.service.js';
 import { drawOpponent, getDraw, resetDraw, undoDrawMatch } from './draw.service.js';
+import {
+  drawPlaceForTeam,
+  getGroupDraw,
+  resetGroupDraw,
+  undoDrawPlace,
+} from './group-draw.service.js';
 import { getAdminEventConfig, updateEventConfig } from './event-config.service.js';
 import {
   createMediaFromBuffer,
@@ -148,6 +154,37 @@ export async function drawOpponentHandler(
 ): Promise<FastifyReply> {
   const actor = extractAdminActor(request);
   return created(reply, await drawOpponent(request.body.teamId, actor));
+}
+
+export async function getGroupDrawHandler(
+  _request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  return success(reply, await getGroupDraw());
+}
+
+export async function drawPlaceHandler(
+  request: FastifyRequest<{ Body: DrawOpponentBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractAdminActor(request);
+  return created(reply, await drawPlaceForTeam(request.body.teamId, actor));
+}
+
+export async function undoDrawPlaceHandler(
+  request: FastifyRequest<{ Params: TeamIdParams }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  await undoDrawPlace(request.params.teamId, extractAdminActor(request));
+  return reply.code(204).send();
+}
+
+export async function resetGroupDrawHandler(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  await resetGroupDraw(extractAdminActor(request));
+  return reply.code(204).send();
 }
 
 export async function undoDrawMatchHandler(
