@@ -14,18 +14,19 @@ import { toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
 import { groupByCompany, isMensTeam, toDrawTeam, type DrawTeam } from './draw.service.js';
 
 /**
- * The men's knockout draw: 4 groups of 8 places. In a group, place 1 plays 8, 2 plays 7, 3 plays 6
- * and 4 plays 5. A and B winners meet in one semi final, C and D winners in the other.
- *
- * Places are opened in this order, so any number of teams is spread evenly: every match gets one
- * team before any match gets two, and A/C (opposite halves) get the extra teams first.
+ * The men's knockout draw: 4 groups of 8 places. In a group, place 1 plays 2, 3 plays 4, 5 plays 6
+ * and 7 plays 8. A and B winners meet in one semi final, C and D winners in the other.
+ * Larger groups come first in this order, so they are in opposite halves.
  */
-export const PLACE_ORDER = [1, 3, 2, 4, 8, 6, 7, 5].flatMap((position) =>
-  ['A', 'C', 'B', 'D'].map((group) => `${group}${position}`),
-);
+const GROUPS = ['A', 'C', 'B', 'D'];
+const GROUP_SIZE = 8;
 
 const groupOf = (place: string): string => place.charAt(0);
-const opponentPlace = (place: string): string => `${groupOf(place)}${9 - Number(place.charAt(1))}`;
+const positionOf = (place: string): number => Number(place.charAt(1));
+const opponentPlace = (place: string): string => {
+  const position = positionOf(place);
+  return `${groupOf(place)}${position % 2 === 0 ? position - 1 : position + 1}`;
+};
 
 export interface DrawnPlace {
   place: string;
@@ -42,10 +43,48 @@ export interface GroupDrawState {
 
 type TakenPlace = { place: string; team: Team };
 
+/**
+ * How many places each group (in GROUPS order) uses, so that the empty places are the last ones of
+ * a group. Groups are as even as possible, but a group of 5 is avoided: its 5th team would reach
+ * the group final without playing. `minSizes` keeps places that are already taken.
+ */
+function getGroupSizes(total: number, minSizes: number[]): number[] | undefined {
+  let best: { sizes: number[]; score: number } | undefined;
+  const visit = (sizes: number[], left: number): void => {
+    const min = minSizes[sizes.length];
+    if (min === undefined) {
+      if (left !== 0) return;
+      const score = sizes.reduce((sum, size) => sum + size * size + (size === 5 ? 1000 : 0), 0);
+      if (!best || score < best.score) best = { sizes, score };
+      return;
+    }
+    // Largest first, so the first of equally good splits gives the extra teams to the first groups.
+    for (let size = Math.min(GROUP_SIZE, left); size >= min; size--) {
+      visit([...sizes, size], left - size);
+    }
+  };
+  visit([], total);
+  return best?.sizes;
+}
+
 /** Open places, one for each team that still has to be drawn. */
 export function getOpenPlaces(taken: TakenPlace[], undrawnCount: number): string[] {
   const takenPlaces = new Set(taken.map((entry) => entry.place));
-  return PLACE_ORDER.filter((place) => !takenPlaces.has(place)).slice(0, undrawnCount);
+  const minSizes = GROUPS.map((group) =>
+    Math.max(0, ...[...takenPlaces].filter((place) => groupOf(place) === group).map(positionOf)),
+  );
+  const total = Math.min(taken.length + undrawnCount, GROUPS.length * GROUP_SIZE);
+  // Teams that left after the draw can leave more gaps than there are teams: fill the first gaps.
+  const sizes = getGroupSizes(total, minSizes) ?? minSizes;
+
+  const open: string[] = [];
+  for (let position = 1; position <= GROUP_SIZE; position++) {
+    GROUPS.forEach((group, index) => {
+      const place = `${group}${position}`;
+      if (position <= (sizes[index] ?? 0) && !takenPlaces.has(place)) open.push(place);
+    });
+  }
+  return open.slice(0, undrawnCount);
 }
 
 /** Whether every company's remaining teams can still go to groups without a colleague. */

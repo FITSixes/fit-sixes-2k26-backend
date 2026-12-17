@@ -252,6 +252,17 @@ function evalExpression(
     return typeof val === 'string' && val.toLowerCase().includes(needle);
   }
 
+  const lowerMatch = expr.match(/^lower\((.+)\)\s*=\s*\$(\d+)$/i);
+  if (lowerMatch?.[1] && lowerMatch[2]) {
+    const value = row[resolveColKey(lowerMatch[1])];
+    return typeof value === 'string' && value.toLowerCase() === params[Number(lowerMatch[2]) - 1];
+  }
+
+  const notEqualMatch = expr.match(/^(.+?)\s*<>\s*\$(\d+)$/);
+  if (notEqualMatch?.[1] && notEqualMatch[2]) {
+    return row[resolveColKey(notEqualMatch[1])] !== params[Number(notEqualMatch[2]) - 1];
+  }
+
   const cmpMatch = expr.match(/^(.+?)\s*(=|<=|>)\s*\$(\d+)$/);
   if (cmpMatch?.[1] && cmpMatch[2] && cmpMatch[3]) {
     const key = resolveColKey(cmpMatch[1]);
@@ -1350,6 +1361,65 @@ describe('Admin Team Review Queue & Live Stats (/api/v1/admin/teams*)', () => {
         headers: { authorization: reviewerAuth },
       });
       expect(missingRes.statusCode).toBe(404);
+    });
+  });
+
+  describe('POST /api/v1/admin/teams', () => {
+    const input = {
+      division: 'MENS_INDUSTRY',
+      teamName: 'Late Entry',
+      organizationName: 'Late Org',
+      captainName: 'Late Captain',
+      captainEmail: 'Nobody@Late.lk',
+      captainPhone: '0771234567',
+    };
+    const add = (changes: object = {}, authorization = adminAuth) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/teams',
+        headers: { authorization },
+        payload: { ...input, ...changes },
+      });
+
+    it('adds an approved team after registration closed, without emailing anyone', async () => {
+      store.eventConfigs[0]!.registrationCloseAt = new Date('2020-01-01');
+      const res = await add();
+      expect(res.statusCode).toBe(201);
+      expect(res.json().data).toMatchObject({
+        teamName: 'Late Entry',
+        status: 'APPROVED',
+        registrationCode: 'FS26-MI-001',
+        captainUserId: ADMIN_ID,
+        reviewedBy: ADMIN_ID,
+        captainEmail: 'nobody@late.lk',
+      });
+      expect(store.auditLogs.map((log) => log.action)).toEqual(['TEAM_ADDED_BY_ADMIN']);
+      expect(revalidationCalls).toEqual([['landing', 'stats']]);
+      expect(sentApprovedEmails).toEqual([]);
+
+      expect((await add({ teamName: 'late entry' })).json().error.code).toBe('DUPLICATE_TEAM_NAME');
+    });
+
+    it('gives the team to the captain only when that account is verified', async () => {
+      const captain = store.users.find((user) => user.id === CAPTAIN_ID)!;
+      captain.emailVerifiedAt = new Date();
+      const linked = await add({ captainEmail: captain.email.toUpperCase() });
+      expect(linked.json().data.captainUserId).toBe(CAPTAIN_ID);
+
+      captain.emailVerifiedAt = null;
+      const unlinked = await add({ teamName: 'Second', captainEmail: captain.email });
+      expect(unlinked.json().data.captainUserId).toBe(ADMIN_ID);
+      // maxTeams for this division is 2
+      expect((await add({ teamName: 'Third' })).json().error.code).toBe('DIVISION_FULL');
+    });
+
+    it('is only for admins and checks the details', async () => {
+      const before = store.teams.length;
+      for (const auth of [reviewerAuth, captainAuth, scorerAuth]) {
+        expect((await add({}, auth)).statusCode).toBe(403);
+      }
+      expect((await add({ captainPhone: 'x' })).statusCode).toBeGreaterThanOrEqual(400);
+      expect(store.teams).toHaveLength(before);
     });
   });
 

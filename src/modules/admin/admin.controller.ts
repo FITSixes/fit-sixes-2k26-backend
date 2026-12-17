@@ -1,6 +1,7 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { ValidationError } from '../../lib/errors.js';
 import { created, paginated, success } from '../../lib/response.js';
+import type { CreateTeamBody } from '../teams/teams.schemas.js';
 import {
   createMediaMetadataSchema,
   createMediaSchema,
@@ -65,6 +66,7 @@ import {
 } from './partners.service.js';
 import { listAdminStats, updateStat } from './stats.service.js';
 import {
+  createAdminTeam,
   getAdminTeamDetail,
   listAdminTeams,
   reviewTeam,
@@ -161,6 +163,14 @@ export async function getGroupDrawHandler(
   reply: FastifyReply,
 ): Promise<FastifyReply> {
   return success(reply, await getGroupDraw());
+}
+
+export async function createAdminTeamHandler(
+  request: FastifyRequest<{ Body: CreateTeamBody }>,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const actor = extractAdminActor(request);
+  return created(reply, await createAdminTeam(request.body, actor, request.log));
 }
 
 export async function drawPlaceHandler(

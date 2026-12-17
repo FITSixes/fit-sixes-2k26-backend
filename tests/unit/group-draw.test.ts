@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Team } from '../../src/db/schema/index.js';
 
 vi.mock('../../src/db/index.js', () => ({ db: {}, withTransaction: vi.fn() }));
-const { PLACE_ORDER, getPlacesForTeam } = await import(
+const { getOpenPlaces, getPlacesForTeam } = await import(
   '../../src/modules/admin/group-draw.service.js'
 );
 
@@ -37,26 +37,50 @@ function runDraw(allTeams: Team[]): Map<string, Team> {
 const singles = (count: number) => Array.from({ length: count }, (_, i) => `Company ${i}`);
 
 describe("men's group draw", () => {
-  it('has 32 different places', () => {
-    expect(new Set(PLACE_ORDER).size).toBe(32);
+  const groupSizes = (places: string[]) =>
+    ['A', 'B', 'C', 'D'].map((group) => {
+      const positions = places.filter((place) => place.startsWith(group)).map((place) => +place[1]!);
+      // The empty places are always the last ones of the group.
+      expect(positions.sort()).toEqual(positions.map((_, i) => i + 1));
+      return positions.length;
+    });
+
+  it('leaves the last places of each group empty, and no team reaches a group final unplayed', () => {
+    for (let count = 16; count <= 32; count++) {
+      const sizes = groupSizes([...runDraw(makeTeams(singles(count))).keys()]);
+      expect(sizes.reduce((sum, size) => sum + size)).toBe(count);
+      expect(Math.min(...sizes)).toBeGreaterThanOrEqual(3);
+      expect(sizes).not.toContain(5);
+    }
+    expect(groupSizes(getOpenPlaces([], 22))).toEqual([6, 6, 6, 4]);
+    expect(groupSizes(getOpenPlaces([], 24))).toEqual([6, 6, 6, 6]);
+    expect(groupSizes(getOpenPlaces([], 32))).toEqual([8, 8, 8, 8]);
   });
 
-  it('spreads any number of teams evenly, with a team in every first-round match', () => {
-    for (let count = 16; count <= 32; count++) {
-      const bracket = runDraw(makeTeams(singles(count)));
-      expect(bracket.size).toBe(count);
-      const sizes = ['A', 'B', 'C', 'D'].map(
-        (group) => [...bracket.keys()].filter((place) => place.startsWith(group)).length,
-      );
-      expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThanOrEqual(1);
-      for (const group of ['A', 'B', 'C', 'D']) {
-        for (const position of [1, 2, 3, 4]) {
-          expect(
-            bracket.has(`${group}${position}`) || bracket.has(`${group}${9 - position}`),
-          ).toBe(true);
-        }
-      }
-    }
+  it('opens places for teams approved during or after the draw', () => {
+    const teams = makeTeams(singles(24));
+    const taken = [...runDraw(teams.slice(0, 22))].map(([place, team]) => ({ place, team }));
+    expect(getOpenPlaces(taken, 2)).toEqual(['D5', 'D6']);
+  });
+
+  it('keeps places that are already taken, and fills gaps of teams that left', () => {
+    const [a, b, c] = makeTeams(singles(3));
+    const taken = [
+      { place: 'A8', team: a! },
+      { place: 'B8', team: b! },
+      { place: 'C8', team: c! },
+    ];
+    expect(getOpenPlaces(taken, 2)).toEqual(['A1', 'C1']);
+    expect(groupSizes([...getOpenPlaces(taken, 29), 'A8', 'B8', 'C8'])).toEqual([8, 8, 8, 8]);
+    expect(getOpenPlaces(taken, 40)).toHaveLength(29);
+  });
+
+  it('does not treat teams that an admin added under their own account as one company', () => {
+    const added = makeTeams(singles(22)).map(
+      (team, i) => (i < 8 ? { ...team, captainUserId: 'admin', reviewedBy: 'admin' } : team),
+    );
+    expect(getPlacesForTeam(added[0]!, added.slice(1), [{ place: 'A1', team: added[1]! }]))
+      .toContain('A2');
   });
 
   it('always puts teams of one company in different groups', () => {

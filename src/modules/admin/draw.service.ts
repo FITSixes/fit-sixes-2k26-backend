@@ -60,7 +60,8 @@ function normalizeCompanyName(name: string): string {
 
 /**
  * Groups teams that must not play each other: company teams with the same company name, plan or
- * captain account. University teams are not grouped.
+ * captain account. University teams are not grouped. Teams that an admin added (and so approved)
+ * under their own account can be from any company, so that account does not group them.
  */
 export function groupByCompany(candidates: Team[]): Team[][] {
   let groups: { keys: Set<string>; members: Team[] }[] = [];
@@ -69,7 +70,7 @@ export function groupByCompany(candidates: Team[]): Team[][] {
     const keys = isCompany
       ? [
           `name:${normalizeCompanyName(team.organizationName)}`,
-          `captain:${team.captainUserId}`,
+          ...(team.captainUserId === team.reviewedBy ? [] : [`captain:${team.captainUserId}`]),
           ...(team.registrationGroupId ? [`plan:${team.registrationGroupId}`] : []),
         ]
       : [`team:${team.id}`];

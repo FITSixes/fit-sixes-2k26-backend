@@ -2,7 +2,9 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { authenticate } from '../../middleware/authenticate.js';
 import { authorize } from '../../middleware/authorize.js';
+import { createTeamSchema } from '../teams/teams.schemas.js';
 import {
+  createAdminTeamHandler,
   createAnnouncementHandler,
   createMediaHandler,
   createPartnerHandler,
@@ -81,6 +83,8 @@ import {
 const adminOnlyRoutes: FastifyPluginAsync = async (app) => {
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
   typedApp.addHook('onRequest', authorize('ADMIN'));
+
+  typedApp.post('/teams', { schema: { body: createTeamSchema } }, createAdminTeamHandler);
 
   typedApp.post(
     '/teams/:teamId/changes/review',

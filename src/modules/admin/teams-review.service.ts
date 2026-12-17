@@ -1,11 +1,13 @@
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
-import { db, withTransaction } from '../../db/index.js';
+import { db, withTransaction, type TransactionDatabase } from '../../db/index.js';
 import {
   eventConfigs,
   paymentSlips,
   players,
   teams,
+  users,
   type DivisionKey,
+  type DivisionRuleConfig,
   type PaymentSlip,
   type Player,
   type Team,
@@ -25,6 +27,7 @@ import {
 } from '../../services/revalidation.service.js';
 import {
   assertTeamNameAvailable,
+  getActiveEventConfig,
   getEventConfigForEdition,
   getPlanPaidLkr,
   isUniqueViolation,
@@ -33,6 +36,7 @@ import {
   validateSquadForTeam,
   writeSquad,
 } from '../teams/teams.service.js';
+import type { CreateTeamBody } from '../teams/teams.schemas.js';
 import type { AdminTeamsQuery, ReviewTeamBody, ReviewTeamChangesBody } from './admin.schemas.js';
 import { normalizeAuditIp, toAuditSnapshot, type AdminActorContext } from './admin.utils.js';
 
@@ -123,6 +127,126 @@ function generateNextRegistrationCode(
   }
 
   return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
+
+/**
+ * Checks that the division has room for one more approved team, and returns the next code for it.
+ * Call it under the division lock.
+ */
+async function getNextApprovedCode(
+  tx: TransactionDatabase,
+  { editionYear, division }: Pick<Team, 'editionYear' | 'division'>,
+  divisionRule: DivisionRuleConfig | undefined,
+): Promise<string> {
+  const divisionTeams = await tx
+    .select({
+      status: teams.status,
+      registrationCode: teams.registrationCode,
+    })
+    .from(teams)
+    .where(and(eq(teams.editionYear, editionYear), eq(teams.division, division)));
+
+  const approvedCount = divisionTeams.filter((row) => row.status === 'APPROVED').length;
+  if (divisionRule && approvedCount >= divisionRule.maxTeams) {
+    throw new ConflictError(
+      `Division ${division} has reached its maximum capacity of ${divisionRule.maxTeams} approved teams`,
+      [
+        {
+          field: 'division',
+          issue: 'DIVISION_FULL',
+          message: `Maximum approved teams (${divisionRule.maxTeams}) reached for ${division}`,
+        },
+      ],
+      'DIVISION_FULL',
+    );
+  }
+
+  return generateNextRegistrationCode(
+    editionYear,
+    division,
+    divisionTeams.map((row) => row.registrationCode),
+  );
+}
+
+async function lockDivision(
+  tx: TransactionDatabase,
+  { editionYear, division }: Pick<Team, 'editionYear' | 'division'>,
+): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`${editionYear}:${division}`}))`);
+}
+
+/**
+ * Adds a team for the committee, also after registration closed. It is approved at once; the squad
+ * and payment slip can follow later. The team belongs to the captain's verified account, or to the
+ * admin when the captain has none. Nobody is emailed.
+ */
+export async function createAdminTeam(
+  input: CreateTeamBody,
+  actor: AdminActorContext,
+  logger?: RevalidationLogger,
+): Promise<AdminTeamDetail> {
+  const team = await withTransaction(async (tx) => {
+    const config = await getActiveEventConfig(tx);
+    const divisionRule = config.divisionsConfig?.[input.division];
+    const place = { editionYear: config.editionYear, division: input.division };
+
+    await lockDivision(tx, place);
+    await assertTeamNameAvailable(tx, { ...place, teamName: input.teamName });
+    const registrationCode = await getNextApprovedCode(tx, place, divisionRule);
+
+    const [captain] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(
+        and(
+          eq(sql`lower(${users.email})`, input.captainEmail),
+          isNotNull(users.emailVerifiedAt),
+          eq(users.isActive, true),
+        ),
+      )
+      .limit(1);
+
+    const now = new Date();
+    let created: Team | undefined;
+    try {
+      [created] = await tx
+        .insert(teams)
+        .values({
+          ...input,
+          ...place,
+          captainUserId: captain?.id ?? actor.actorUserId,
+          feeAmountLkr: divisionRule?.feeAmountLkr ?? 0,
+          status: 'APPROVED',
+          registrationCode,
+          submittedAt: now,
+          reviewedBy: actor.actorUserId,
+          reviewedAt: now,
+        })
+        .returning();
+    } catch (error) {
+      if (isUniqueViolation(error)) throw teamNameTakenError(input.teamName);
+      throw error;
+    }
+    if (!created) {
+      throw new Error('Failed to create team record');
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: actor.actorUserId,
+        action: 'TEAM_ADDED_BY_ADMIN',
+        entityType: 'team',
+        entityId: created.id,
+        afterState: toAuditSnapshot(created),
+        ipAddress: normalizeAuditIp(actor.ipAddress),
+      },
+      tx,
+    );
+    return created;
+  });
+
+  await triggerRevalidation(['landing', 'stats'], { logger });
+  return { ...team, players: [], paymentSlips: [] };
 }
 
 /**
@@ -278,8 +402,7 @@ export async function reviewTeam(
     }
 
     if (input.decision === 'APPROVE') {
-      const lockKey = `${initialTeam.editionYear}:${initialTeam.division}`;
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+      await lockDivision(tx, initialTeam);
     }
 
     // Re-read inside transaction (and after advisory lock on APPROVE) so concurrent reviews observe latest status.
@@ -359,37 +482,12 @@ export async function reviewTeam(
         .where(eq(eventConfigs.isActive, true))
         .limit(1);
 
-      const divisionRule = activeConfig?.divisionsConfig?.[team.division];
-      const divisionTeams = await tx
-        .select({
-          status: teams.status,
-          registrationCode: teams.registrationCode,
-        })
-        .from(teams)
-        .where(and(eq(teams.editionYear, team.editionYear), eq(teams.division, team.division)));
-
-      const approvedCount = divisionTeams.filter((row) => row.status === 'APPROVED').length;
-      if (divisionRule && approvedCount >= divisionRule.maxTeams) {
-        throw new ConflictError(
-          `Division ${team.division} has reached its maximum capacity of ${divisionRule.maxTeams} approved teams`,
-          [
-            {
-              field: 'division',
-              issue: 'DIVISION_FULL',
-              message: `Maximum approved teams (${divisionRule.maxTeams}) reached for ${team.division}`,
-            },
-          ],
-          'DIVISION_FULL',
-        );
-      }
-
-      const registrationCode =
-        team.registrationCode ??
-        generateNextRegistrationCode(
-          team.editionYear,
-          team.division,
-          divisionTeams.map((row) => row.registrationCode),
-        );
+      const nextCode = await getNextApprovedCode(
+        tx,
+        team,
+        activeConfig?.divisionsConfig?.[team.division],
+      );
+      const registrationCode = team.registrationCode ?? nextCode;
 
       const [updatedSlip] = await tx
         .update(paymentSlips)
